@@ -1,3 +1,5 @@
+> **Vietnamese edition:** this fork is maintained specifically for Vietnamese localization. See [the Vietnamese README](README.md) for fork-specific changes, current installation notes and version history. The English material below documents the upstream project and may not reflect every fork-specific modification.
+
 <div align="center">
   <img src="assets/logo.svg" width="72" height="72" alt="Agy Powertools Logo" />
   <h1>Agy Powertools</h1>

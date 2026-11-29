@@ -230,6 +230,11 @@ Mọi thiết lập áp dụng trực tiếp trong **Powertools -> Cài đặt**
 <a id="lich-su-phien-ban"></a>
 ## Lịch sử phiên bản
 
+### v2.16.13 — Sửa tự khởi động trên Windows
+
+- Vá cả lối tắt trong thư mục Windows Startup để Powertools nạp ngay từ lần mở đầu tiên.
+- Không còn cần hộp xác nhận khởi động lại khi Antigravity tự chạy cùng Windows.
+
 ### v2.16.12 — Bản độc lập tiếng Việt
 
 - Chuyển nguồn cập nhật và phát hành sang `lowji194/agy-powertools-vi`.

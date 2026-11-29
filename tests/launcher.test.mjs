@@ -145,29 +145,33 @@ test('Windows .lnk shortcuts targeting Antigravity.exe are updated and restored 
   try {
     const home = join(root, 'home'), dataDir = join(root, 'data');
     const desktop = join(home, 'Desktop');
+    const startup = join(home, 'AppData', 'Roaming', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
     mkdirSync(desktop, { recursive: true });
+    mkdirSync(startup, { recursive: true });
     const fakeAgy = join(root, 'Antigravity.exe'), fakeOther = join(root, 'Other.exe');
     writeFileSync(fakeAgy, ''); writeFileSync(fakeOther, '');
-    const agyLnk = join(desktop, 'Antigravity.lnk'), otherLnk = join(desktop, 'Other.lnk');
+    const agyLnk = join(desktop, 'Antigravity.lnk'), startupLnk = join(startup, 'Antigravity.lnk'), otherLnk = join(desktop, 'Other.lnk');
     spawnSync('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-Command',
-      `$ws = New-Object -ComObject WScript.Shell; $s1 = $ws.CreateShortcut($env:L1); $s1.TargetPath = $env:T1; $s1.Arguments = '--wsl-distro=Ubuntu'; $s1.Save(); $s2 = $ws.CreateShortcut($env:L2); $s2.TargetPath = $env:T2; $s2.Save()`
-    ], { env: { ...process.env, L1: agyLnk, T1: fakeAgy, L2: otherLnk, T2: fakeOther }, windowsHide: true });
+      `$ws = New-Object -ComObject WScript.Shell; $s1 = $ws.CreateShortcut($env:L1); $s1.TargetPath = $env:T1; $s1.Arguments = '--wsl-distro=Ubuntu'; $s1.Save(); $ss = $ws.CreateShortcut($env:LS); $ss.TargetPath = $env:T1; $ss.Save(); $s2 = $ws.CreateShortcut($env:L2); $s2.TargetPath = $env:T2; $s2.Save()`
+    ], { env: { ...process.env, L1: agyLnk, LS: startupLnk, T1: fakeAgy, L2: otherLnk, T2: fakeOther }, windowsHide: true });
 
     const configured = configureLaunchers({ home, dataDir, platform: 'win32', sandbox: true });
-    assert.deepEqual(configured.updated, [agyLnk]);
+    assert.deepEqual(new Set(configured.updated), new Set([agyLnk, startupLnk]));
     const readArgs = lnk => spawnSync('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject WScript.Shell).CreateShortcut($env:L).Arguments`
     ], { env: { ...process.env, L: lnk }, encoding: 'utf8', windowsHide: true }).stdout.trim();
     assert.equal(readArgs(agyLnk), '--wsl-distro=Ubuntu --remote-debugging-port=0');
+    assert.equal(readArgs(startupLnk), '--remote-debugging-port=0');
     assert.equal(readArgs(otherLnk), '');
 
     const second = configureLaunchers({ home, dataDir, platform: 'win32', sandbox: true });
     assert.deepEqual(second.updated, []);
 
     const restored = restoreLaunchers({ home, dataDir, platform: 'win32', sandbox: true });
-    assert.deepEqual(restored.restored, [agyLnk]);
+    assert.deepEqual(new Set(restored.restored), new Set([agyLnk, startupLnk]));
     assert.equal(readArgs(agyLnk), '--wsl-distro=Ubuntu');
+    assert.equal(readArgs(startupLnk), '');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

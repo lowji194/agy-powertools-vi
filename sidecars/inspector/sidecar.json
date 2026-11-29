@@ -4,7 +4,7 @@
     "main.mjs"
   ],
   "env": {
-    "AGY_POWERTOOLS_VERSION": "2.16.12"
+    "AGY_POWERTOOLS_VERSION": "2.16.13"
   },
   "restart_policy": "always",
   "display_name": "Powertools",

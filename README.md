@@ -256,3 +256,17 @@ Xem toàn bộ lịch sử phiên bản đầy đủ tại [README_EN.md](README
 - **Mã nguồn gốc**: [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools)
 - **Giấy phép**: [MIT License](LICENSE) (lịch chọn khoảng ngày tùy biến từ HextaUI dùng `react-day-picker` và `date-fns`; xem [lib/vendor/NOTICE.txt](lib/vendor/NOTICE.txt))
 - **Báo lỗi**: [GitHub Issues (Upstream)](https://github.com/WhiteBr1ck/agy-powertools/issues)
+
+---
+
+## ☕ Buy me a coffee
+
+If you find this project useful, consider buying me a coffee to support its maintenance and development. Thank you!
+
+| Method | Details | Notes |
+| :--- | :--- | :--- |
+| **PayPal** | `theloi194@gmail.com` | International donation |
+| **Bank Transfer (Vietnam)** | **VietinBank** · `0963159294` · **Nguyễn Thế Lợi** | Verify recipient name before sending |
+| **USDT (Crypto)** | `0x51b43240b2f863a4c3697c710819814c8b39b158` | **BNB Smart Chain (BEP20)** only |
+
+> Full details & QR code: [theloi.io.vn/pay](https://theloi.io.vn/pay/)

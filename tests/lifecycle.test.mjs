@@ -228,6 +228,7 @@ test('release includes locale modules, static Windows relaunch scripts, and omit
   for (const lang of ['index','fr','ja','ko','de','es','ru','vi']) assert.ok(names.has(`lib/locales/${lang}.mjs`));
   assert.ok(names.has('scripts/relaunch-worker.mjs'));
   assert.ok(names.has('scripts/relaunch-antigravity.cmd'));
+  assert.ok(names.has('scripts/relaunch-antigravity.vbs'));
   assert.ok(![...names].some(name=>/^docs\/README_/.test(name)));
 });
 

@@ -1125,7 +1125,7 @@ test('relaunch scripts escalate lingering POSIX processes to SIGKILL, resolve Li
   }
 });
 
-test('Windows relaunch uses AV-clean static explorer-cmd / node-worker architecture (zero PowerShell/.ps1/.lnk) with proxy, onboarding sync, and legacy cleanup (Issues #53, #59 & #61)', async () => {
+test('Windows relaunch uses hidden explorer-vbs / node-worker architecture (zero PowerShell/.ps1/.lnk) with proxy, onboarding sync, and legacy cleanup (Issues #53, #59 & #61)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-win-relaunch-53-'));
   try {
     const stdDataDir = join(root, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
@@ -1148,7 +1148,7 @@ test('Windows relaunch uses AV-clean static explorer-cmd / node-worker architect
     mkdirSync(join(root, 'AppData', 'Roaming', 'Antigravity'), { recursive: true });
     writeFileSync(appStoragePath, JSON.stringify({ 'agy.onboarding.lastLoginUsername': 'old@example.com', 'agy.onboarding.lastLoginIsGcpTos': 'false' }));
 
-    // 1. Standard plugin_data dir -> explorer.exe launches static shipped scripts/relaunch-antigravity.cmd (Job Object escape, zero PowerShell/.lnk)
+    // 1. Standard plugin_data dir -> explorer.exe launches the hidden VBS wrapper (Job Object escape, zero PowerShell/.lnk and no console flash)
     const stdSpawned = [];
     const stdRes = scheduleRelaunchWithDebugPort({
       dataDir: stdDataDir,
@@ -1161,11 +1161,11 @@ test('Windows relaunch uses AV-clean static explorer-cmd / node-worker architect
     });
     assert.equal(stdRes.scheduled, true);
     assert.equal(stdRes.proxyActive, true);
-    assert.equal(stdRes.launchMethod, 'explorer-cmd');
+    assert.equal(stdRes.launchMethod, 'explorer-vbs-hidden');
     assert.ok(stdRes.nonce && stdRes.ackPath && stdRes.jobPath);
     assert.equal(stdSpawned.length, 1);
     assert.match(stdSpawned[0].cmd, /explorer\.exe$/i);
-    assert.ok(stdSpawned[0].args[0].endsWith('relaunch-antigravity.cmd'));
+    assert.ok(stdSpawned[0].args[0].endsWith('relaunch-antigravity.vbs'));
     assert.equal(existsSync(join(stdDataDir, 'relaunch-antigravity.ps1')), false);
     assert.equal(existsSync(join(stdDataDir, 'relaunch-antigravity.lnk')), false);
     assert.equal(existsSync(join(stdDataDir, 'relaunch-antigravity.ack')), false);

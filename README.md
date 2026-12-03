@@ -27,6 +27,8 @@
   <img src="docs/images/hero-workspace.png" alt="Giao diện làm việc Agy Powertools" width="100%" />
 </p>
 
+[Ảnh đại diện 4:3 cho bài giới thiệu](docs/images/marketplace-cover.png)
+
 > **Giới thiệu bản Fork Việt hóa:** Đây là nhánh phát triển bổ sung gói ngôn ngữ **Tiếng Việt hoàn chỉnh (`lib/locales/vi.mjs` - hơn 2.300 chuỗi)** trên nền mã nguồn gốc [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) (giấy phép MIT).
 > - Gắn vào Antigravity 2.0 qua giao diện debug cục bộ và đọc các tệp session SQLite/JSONL ở chế độ **chỉ đọc**, không sửa file cài đặt gốc của ứng dụng.
 > - Bản độc lập này kiểm tra cập nhật từ `lowji194/agy-powertools-vi`; cập nhật trong ứng dụng chỉ dùng các gói phát hành có kiểm tra SHA-256 từ repository này.

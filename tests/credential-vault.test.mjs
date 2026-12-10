@@ -1,25 +1,31 @@
+import { extractJwtEmail, extractStandaloneOAuthEnvelopeMeta } from '../lib/ssh-account.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
+import { createAccountsStore } from '../lib/accounts.mjs';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ACTIVE_TARGET,
   ACTIVE_USERNAME,
   SECRET_SERVICE,
+  SSH_VAULT_SERVICE,
   VAULT_SERVICE,
   buildMacKeychainReadScript,
   buildMacKeychainWriteScript,
   createCredentialVault,
+  clearStandaloneDictationToken,
   deleteSecret,
   extractCredentialEmail,
   extractCredentialMeta,
   extractCredentialRefreshHash,
   readSecret,
   secretTargetFor,
+  sshHostScope,
+  sshVaultTargetFor,
   vaultTargetFor,
   writeSecret
 } from '../lib/credential-vault.mjs';
@@ -181,6 +187,58 @@ test('credential vault extracts id_token_email and blocks mismatched writes acro
   assert.equal(winEnvs[1].AGY_CRED_EXPECTED_EMAIL, 'beta@example.com');
 });
 
+test('Windows credential copy and write keep managed-array copying inside AgyWinCred', () => {
+  let script;
+  const vault = createCredentialVault({ platform: 'win32', runSpawn(_cmd, args) {
+    script = args[args.indexOf('-Command') + 1];
+    return { status: 0, stdout: '{"ok":true,"exists":false}', stderr: '' };
+  } });
+  vault.probe({ force: true });
+  const [csharp, powershell] = script.split(/^"@/m);
+  assert.match(csharp, /class AgyWinCred[\s\S]*CopyToCredentialBlob[\s\S]*Marshal\.Copy\(bytes, 0, destination, size\)/);
+  assert.doesNotMatch(powershell, /Marshal\]::Copy\(\$bytes,/);
+  for (const op of ['copy', 'write']) {
+    const branch = powershell.split("$op -eq '" + op + "'")[1].split('} elseif')[0];
+    assert.match(branch, /\[AgyWinCred\]::CopyToCredentialBlob\(\$bytes, \$blobCopy, \$size\)/);
+  }
+});
+
+test('Windows Credential Manager writes and copies nonzero bytes between isolated test targets', { skip: process.platform !== 'win32' }, () => {
+  const from = randomUUID();
+  const to = randomUUID();
+  const value = JSON.stringify({ id_token_email: 'vault-test@example.com', sample: 'X'.repeat(600) });
+  let script;
+  const vault = createCredentialVault({ platform: 'win32', runSpawn(cmd, args, opts) {
+    script = args;
+    return spawnSync(cmd, args, opts);
+  } });
+  try {
+    const written = vault.writeSecret(from, value);
+    assert.equal(written.ok, true, written.error);
+    const copied = spawnSync('powershell.exe', script, {
+      encoding: 'utf8', windowsHide: true, timeout: 25000,
+      env: { ...process.env, AGY_CRED_OP: 'copy', AGY_CRED_SRC: secretTargetFor(from), AGY_CRED_DST: secretTargetFor(to), AGY_CRED_USER: 'agy-test', AGY_CRED_EXPECTED_EMAIL: 'vault-test@example.com', AGY_CRED_EXPECTED_HASH: '' }
+    });
+    assert.equal(copied.status, 0, copied.stderr);
+    assert.equal(JSON.parse(copied.stdout).ok, true, copied.stdout);
+    assert.equal(vault.readSecret(to).value, value);
+
+    const conflicting = JSON.stringify({ id_token_email: 'vault-test@example.com', id_token: jwtFor('other@example.com') });
+    assert.equal(vault.writeSecret(from, conflicting).ok, true);
+    const inspection = vault.inspect(secretTargetFor(from));
+    assert.equal(inspection.exists, true);
+    assert.equal(inspection.emailConflict, true);
+    assert.equal(inspection.email, undefined);
+    const rejected = vault.copy(secretTargetFor(from), secretTargetFor(to));
+    assert.equal(rejected.mismatch, true);
+    assert.equal(rejected.actualEmail, '');
+    assert.equal(vault.readSecret(to).value, value);
+  } finally {
+    vault.deleteSecret(from);
+    vault.deleteSecret(to);
+  }
+});
+
 test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_email across direct JSON, decoy keys, and WSL envelopes', { skip: process.platform !== 'win32' }, () => {
   let capturedScript = '';
   const probeVault = createCredentialVault({
@@ -229,10 +287,13 @@ test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_em
   const expectedRfEscaped = createHash('sha256').update('rt-escaped-1').digest('hex').slice(0, 12);
   const verifyScript = [
     addTypeBlock,
-    '$cases = @($env:AGY_TEST_C1, $env:AGY_TEST_C2, $env:AGY_TEST_C3, $env:AGY_TEST_C4, $env:AGY_TEST_C5, $env:AGY_TEST_C6, $env:AGY_TEST_C7, $env:AGY_TEST_C8, $env:AGY_TEST_C9)',
+    '$cases = 1..13 | ForEach-Object { [Environment]::GetEnvironmentVariable("AGY_TEST_C$_") }',
     '$out = foreach ($c in $cases) {',
     '  $b = [System.Text.Encoding]::UTF8.GetBytes($c)',
-    '  ([AgyWinCred]::ExtractEmail($b)) + ":" + ([AgyWinCred]::ExtractRefreshHash($b))',
+    '  $unverified = $false',
+    '  $conflict = $false',
+    '  $email = [AgyWinCred]::ExtractEmail($b, [ref]$unverified, [ref]$conflict)',
+    '  $email + ":" + ([AgyWinCred]::ExtractRefreshHash($b)) + $(if ($conflict) { ":conflict" } elseif ($unverified) { ":unverified" })',
     '}',
     'Write-Output ($out -join "|")'
   ].join('\n');
@@ -253,7 +314,11 @@ test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_em
         AGY_TEST_C6: goKeyringDouble,
         AGY_TEST_C7: goKeyringTriple,
         AGY_TEST_C8: 'go-keyring-base64:!!!not-base64!!!',
-        AGY_TEST_C9: escapedDecoyPayload
+        AGY_TEST_C9: escapedDecoyPayload,
+        AGY_TEST_C10: JSON.stringify({ id_token_email: ' ', token: { id_token: jwtFor('JWT@Example.com') } }),
+        AGY_TEST_C11: JSON.stringify({ id_token_email: 'Saved@Example.com', id_token: jwtFor('Other@Example.com'), refresh_token: 'rt-a' }),
+        AGY_TEST_C12: JSON.stringify({ id_token_email: 'Saved@Example.com', token: { id_token: jwtFor('SAVED@example.com') } }),
+        AGY_TEST_C13: JSON.stringify({ id_token_email: 'Saved@Example.com', token: Buffer.from(JSON.stringify({ id_token: jwtFor('Other@Example.com') })).toString('base64') })
       }
     }
   );
@@ -261,7 +326,7 @@ test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_em
   const line = String(res.stdout || '').trim().split(/\r?\n/).filter(Boolean).at(-1) || '';
   assert.equal(
     line,
-    `alpha@example.com:${expectedRfA}|real@example.com:|beta@example.com:${expectedRfBeta}|:|mac@example.com:${expectedRfMac}|mac@example.com:${expectedRfMac}|:|:|escaped@example.com:${expectedRfEscaped}`
+    `alpha@example.com:${expectedRfA}|real@example.com:|beta@example.com:${expectedRfBeta}|:|mac@example.com:${expectedRfMac}|mac@example.com:${expectedRfMac}|:|:|escaped@example.com:${expectedRfEscaped}|jwt@example.com::unverified|:${expectedRfA}:conflict|saved@example.com:|::conflict`
   );
 });
 
@@ -898,4 +963,514 @@ test('generic secret vault fails closed with vault-unavailable across OS backend
   } finally {
     rmSync(scratchHome, { recursive: true, force: true });
   }
+});
+
+test('sshHostScope and sshVaultTargetFor isolate hosts without collisions and reject unsafe inputs', () => {
+  const routes = ['', 'one.conf', 'two.conf'].map(configFile => ({ host: 'dev', configFile }));
+  assert.equal(new Set(routes.map(route => sshVaultTargetFor(route, 'acct-1'))).size, 3);
+  assert.notEqual(sshVaultTargetFor(routes[1], 'acct-1'), sshVaultTargetFor('dev', 'acct-1'));
+  const s1 = sshHostScope('myserver');
+  const s2 = sshHostScope('alice@host-1');
+  const s3 = sshHostScope('alice_host-1');
+  assert.match(s1, /^myserver-[a-f0-9]{8}$/);
+  assert.notEqual(s2, s3);
+  assert.equal(sshVaultTargetFor('myserver', 'acct-1'), `agy-powertools:ssh:${s1}:account:acct-1`);
+  assert.equal(sshVaultTargetFor('myserver', 'acct-1', { wslDistro: 'Ubuntu' }), `agy-powertools:wsl:Ubuntu:ssh:${s1}:account:acct-1`);
+
+  for (const badHost of ['', '  ', '-oProxyCommand=calc', 'host;id', 'host\nwhoami']) {
+    assert.throws(() => sshHostScope(badHost), /SSH/);
+  }
+  assert.throws(() => sshVaultTargetFor('myserver', '../bad'), /账号标识/);
+});
+
+test('large SSH envelopes round-trip through Windows DPAPI, WSL and Linux with shared email/hash validation', t => {
+  const tokenPayload = JSON.stringify({
+    auth_method: 'oauth',
+    email: 'RemoteA@Example.com',
+    token: { access_token: 'ya29.ssh-secret-a'.repeat(150), refresh_token: '1//ssh-refresh-a' }
+  });
+  const envelope = JSON.stringify({
+    v: 1,
+    token: Buffer.from(tokenPayload, 'utf8').toString('base64'),
+    scope: Buffer.from('scope-a', 'utf8').toString('base64')
+  });
+
+  assert.ok(Buffer.byteLength(envelope) > 2560);
+  const sshEnvelopeDir = mkdtempSync(join(tmpdir(), 'agy-ssh-vault-'));
+  t.after(() => rmSync(sshEnvelopeDir, { recursive: true, force: true }));
+  const winSlots = new Map();
+  const protectedData = new Map();
+  let decryptions = 0;
+  let failDelete = false;
+  const powershell = (_cmd, args, opts) => {
+    const op = opts.env.AGY_CRED_OP;
+    const src = opts.env.AGY_CRED_SRC;
+    if (op === 'protect-envelope') {
+      assert.match(args.at(-1), /DataProtectionScope\]::CurrentUser/);
+      assert.ok(!args.at(-1).includes('ya29.ssh-secret-a'));
+      const data = Buffer.from(randomUUID(), 'utf8').toString('base64');
+      protectedData.set(data, { src, plaintext: opts.input });
+      return { status: 0, stdout: JSON.stringify({ ok: true, data }) };
+    }
+    if (op === 'unprotect-envelope') {
+      decryptions++;
+      const entry = protectedData.get(opts.input);
+      assert.equal(entry.src, src);
+      return { status: 0, stdout: JSON.stringify({ ok: true, data: entry.plaintext }) };
+    }
+    if (op === 'read') {
+      const buf = winSlots.get(src);
+      return { status: 0, stdout: JSON.stringify({ ok: true, exists: Boolean(buf), data: buf?.toString('base64') }) };
+    }
+    assert.equal(op, 'remove');
+    if (failDelete) return { status: 1, stdout: JSON.stringify({ ok: false, error: 'locked' }) };
+    winSlots.delete(src);
+    return { status: 0, stdout: '{"ok":true}' };
+  };
+  const winVault = createCredentialVault({
+    platform: 'win32',
+    sshEnvelopeDir,
+    runSpawn: powershell
+  });
+  const target = winVault.sshTargetFor('myserver', 'acct-remote-1');
+  assert.ok(target.startsWith('agy-powertools:ssh:'));
+
+  const badEmailWrite = winVault.writeTargetEnvelope(target, envelope, { expectedEmail: 'other@example.com' });
+  assert.equal(badEmailWrite.ok, false);
+  assert.equal(badEmailWrite.mismatch, true);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+
+  const legacyToken = Buffer.from(JSON.stringify({ id_token_email: 'remotea@example.com' })).toString('base64');
+  const legacyEnvelope = JSON.stringify({ v: 1, token: legacyToken, scope: null });
+  winSlots.set(target, Buffer.from(legacyEnvelope));
+  assert.equal(winVault.readTargetEnvelope(target).envelope, legacyEnvelope);
+
+  const okWrite = winVault.writeTargetEnvelope(target, envelope, { expectedEmail: 'remotea@example.com' });
+  assert.equal(okWrite.ok, true);
+  assert.equal(okWrite.email, 'remotea@example.com');
+  assert.match(okWrite.hash, /^[A-F0-9]{12}$/);
+  assert.match(okWrite.refreshHash, /^[a-f0-9]{12}$/);
+  assert.equal(winVault.inspect(target).hash, okWrite.hash);
+  const beforeHas = decryptions;
+  assert.equal(winVault.has(target), true);
+  assert.equal(decryptions, beforeHas);
+  const [protectedFile] = readdirSync(sshEnvelopeDir);
+  const ciphertext = readFileSync(join(sshEnvelopeDir, protectedFile));
+  assert.equal(protectedData.get(ciphertext.toString('base64')).src, target);
+  assert.ok(!ciphertext.includes(Buffer.from(envelope)));
+
+  const badHashRead = winVault.readTargetEnvelope(target, { expectedEmail: 'remotea@example.com', expectedHash: '000000000000' });
+  assert.equal(badHashRead.ok, false);
+
+  const okRead = winVault.readTargetEnvelope(target, { expectedEmail: 'remotea@example.com', expectedHash: okWrite.hash });
+  assert.equal(okRead.ok, true);
+  assert.equal(okRead.exists, true);
+  assert.equal(okRead.envelope, envelope);
+  assert.equal(okRead.email, 'remotea@example.com');
+
+  failDelete = true;
+  assert.equal(winVault.remove(target).ok, false);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+  failDelete = false;
+  assert.equal(winVault.remove(target).ok, true);
+  assert.equal(winVault.readTargetEnvelope(target).exists, false);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+
+  const wslVault = createCredentialVault({
+    platform: 'linux', wsl: true, wslDistro: 'Ubuntu', sshEnvelopeDir, runSpawn: powershell
+  });
+  const wslTarget = wslVault.sshTargetFor('myserver', 'acct-remote-1');
+  assert.equal(wslVault.writeTargetEnvelope(wslTarget, envelope, { expectedEmail: 'remotea@example.com' }).ok, true);
+  assert.equal(wslVault.readTargetEnvelope(wslTarget).envelope, envelope);
+  assert.equal(winVault.readTargetEnvelope(target).exists, false);
+
+  // 2. Linux secret-tool uses SSH_VAULT_SERVICE isolated from local VAULT_SERVICE
+  const linuxStore = new Map();
+  const linuxCalls = [];
+  const linuxVault = createCredentialVault({
+    platform: 'linux',
+    wsl: false,
+    env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+    runSpawn(_cmd, args, opts) {
+      linuxCalls.push({ args, hasSecretInArgv: args.some(a => String(a).includes('ya29.ssh-secret-a')) });
+      const svc = args[args.indexOf('service') + 1];
+      const user = args[args.indexOf('username') + 1];
+      const key = `${svc}\0${user}`;
+      if (args[0] === 'store') {
+        linuxStore.set(key, Buffer.from(opts.input));
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'lookup') {
+        const val = linuxStore.get(key);
+        return val ? { status: 0, stdout: val, stderr: '' } : { status: 1, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'clear') {
+        linuxStore.delete(key);
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    }
+  });
+  const linuxTarget = linuxVault.sshTargetFor('myserver', 'acct-remote-1');
+  const lw = linuxVault.writeTargetEnvelope(linuxTarget, envelope, { expectedEmail: 'remotea@example.com' });
+  assert.equal(lw.ok, true);
+  assert.ok([...linuxStore.keys()][0].startsWith(`${SSH_VAULT_SERVICE}\0`));
+  assert.equal(linuxCalls.every(c => !c.hasSecretInArgv), true);
+  const li = linuxVault.inspect(linuxTarget);
+  assert.equal(li.exists, true);
+  assert.equal(li.email, 'remotea@example.com');
+  assert.equal(li.hash, lw.hash);
+  assert.equal(linuxVault.readTargetEnvelope(linuxTarget, { expectedEmail: 'remotea@example.com' }).envelope, envelope);
+});
+
+test('Win32 inspection distinguishes a missing slot from a failed CredReadW without exposing credential data', () => {
+  let status = 1;
+  let stdout = '{"ok":false,"error":"read failed: 1312"}';
+  const vault = createCredentialVault({ platform: 'win32', wsl: false, runSpawn(_command, args, opts) {
+    assert.match(args.at(-1), /GetLastWin32Error/);
+    assert.match(args.at(-1), /\$err -eq 1168/);
+    assert.equal(opts.env.AGY_CRED_OP, 'inspect');
+    return { status, stdout };
+  } });
+  assert.deepEqual(vault.inspectSaved('acct-b'), { exists: false, hash: '', unavailable: true, error: 'read failed: 1312' });
+  status = 0;
+  stdout = '{"ok":true,"exists":false,"hash":""}';
+  assert.deepEqual(vault.inspectActive(), { exists: false, hash: '' });
+});
+
+
+const policyFailures = [
+  ['structured language mode', { stdout: '{"ok":false,"reason":"constrained-language"}' }],
+  ['localized Add-Type error', { stderr: 'Add-Type : blockiertes Kommando\n    + FullyQualifiedErrorId : CannotDefineNewType,Microsoft.PowerShell.Commands.AddTypeCommand' }],
+  ['Add-Type PermissionDenied', { stderr: '    + CategoryInfo : PermissionDenied: (:) [Add-Type], PSNotSupportedException' }],
+  ['PowerShell method restriction', { stderr: '    + FullyQualifiedErrorId : MethodInvocationNotSupportedInConstrainedLanguage' }],
+  ['explicit Add-Type language mode error', { stderr: 'Add-Type : blocked in ConstrainedLanguage' }]
+];
+
+for (const [name, failure] of policyFailures) {
+  test(`Windows vault classifies ${name} and logs only a safe diagnostic`, () => {
+    const secret = 'synthetic-token-that-must-stay-redacted';
+    const encoded = Buffer.from(secret).toString('base64');
+    const calls = [];
+    const messages = [];
+    const vault = createCredentialVault({
+      platform: 'win32',
+      logError: message => messages.push(message),
+      runSpawn(command, args, opts) {
+        calls.push(opts.env.AGY_CRED_OP);
+        assert.equal(command, 'powershell.exe');
+        assert.doesNotMatch(JSON.stringify([args, opts.env]), new RegExp(`${secret}|${encoded}`));
+        if (opts.env.AGY_CRED_OP === 'write') assert.equal(opts.input, encoded);
+        return { status: 1, ...failure, stderr: `${failure.stderr || ''}\n${secret} ${encoded}` };
+      }
+    });
+    const info = vault.inspectActive();
+    assert.deepEqual(info, {
+      exists: false, hash: '', unavailable: true, reason: 'constrained-language', error: info.error
+    });
+    assert.match(info.error, /ConstrainedLanguage/);
+    assert.match(info.error, /管理员/);
+    assert.deepEqual(vault.probe(), { supported: false, backend: 'win32-credman', reason: info.error });
+    assert.equal(vault.probe().supported, false);
+    assert.deepEqual(vault.saveActiveTo('test-account'), { ok: false, reason: info.reason, error: info.error });
+    assert.deepEqual(vault.writeSecret('test-secret', secret), {
+      ok: false, available: false, reason: info.reason, error: info.error
+    });
+    assert.deepEqual(calls, ['inspect', 'probe', 'copy', 'write']);
+    assert.equal(messages.length, calls.length);
+    assert.ok(messages.every(message => message.includes(info.reason)));
+    assert.doesNotMatch(JSON.stringify(messages), new RegExp(`${secret}|${encoded}`));
+  });
+}
+
+test('Windows vault redacts unrecognized errors and distinguishes unrelated permission failures', () => {
+  const secret = 'synthetic-token-in-untrusted-errors';
+  const messages = [];
+  const vault = createCredentialVault({
+    platform: 'win32',
+    logError: message => messages.push(message),
+    runSpawn: () => ({
+      status: 1,
+      stdout: JSON.stringify({ ok: false, error: secret }),
+      stderr: `    + CategoryInfo : PermissionDenied: (${secret}) [Get-Item], UnauthorizedAccessException`,
+      error: new Error(secret)
+    })
+  });
+  const result = vault.readSecret('test-secret');
+  assert.equal(result.reason, 'vault-unavailable');
+  assert.equal(result.available, false);
+  assert.equal(messages.length, 1);
+  assert.doesNotMatch(JSON.stringify({ result, messages }), new RegExp(secret));
+});
+
+const sshPolicyEnvelope = JSON.stringify({
+  v: 1, token: Buffer.from('{"id_token_email":"fixture@example.com"}').toString('base64'), scope: null
+});
+
+test('Windows DPAPI policy failures preserve metadata on backup and restore', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-dpapi-policy-'));
+  try {
+    const calls = [];
+    const messages = [];
+    const vault = createCredentialVault({
+      platform: 'win32', sshEnvelopeDir: dir,
+      logError: message => messages.push(message),
+      runSpawn(command, args, { env, input }) {
+        assert.equal(command, 'powershell.exe');
+        assert.match(args.at(-1), /\$ExecutionContext\.SessionState\.LanguageMode/);
+        assert.match(args.at(-1), /\$_\.FullyQualifiedErrorId/);
+        assert.ok(input);
+        calls.push(env.AGY_CRED_OP);
+        return { status: 1, stdout: '{"ok":false,"reason":"constrained-language"}' };
+      }
+    });
+    const target = vault.sshTargetFor('testserver', 'test-account');
+    const write = vault.writeTargetEnvelope(target, sshPolicyEnvelope);
+    assert.deepEqual(write, { ok: false, reason: 'constrained-language', error: write.error });
+    assert.match(write.error, /ConstrainedLanguage/);
+    assert.deepEqual(readdirSync(dir), []);
+    const filename = `${createHash('sha256').update(target).digest('hex')}.dpapi`;
+    writeFileSync(join(dir, filename), 'synthetic-ciphertext');
+    assert.deepEqual(vault.readTargetEnvelope(target), { ...write, exists: false });
+    assert.deepEqual(vault.inspect(target), {
+      exists: false, hash: '', unavailable: true, reason: write.reason, error: write.error
+    });
+    assert.deepEqual(calls, ['protect-envelope', 'unprotect-envelope', 'unprotect-envelope']);
+    assert.equal(messages.length, 3);
+    assert.doesNotMatch(JSON.stringify(messages), /testserver|test-account|synthetic/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const constrainPowerShell = `
+if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {
+  $ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'
+}
+`;
+
+test('Windows PowerShell enforces ConstrainedLanguage on CredMan and DPAPI entry points', { skip: process.platform !== 'win32' }, () => {
+  const vault = createCredentialVault({
+    logError() {},
+    runSpawn(command, args, opts) {
+      const result = spawnSync(command, [...args.slice(0, -1), constrainPowerShell + args.at(-1)], opts);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout.trim(), '{"ok":false,"reason":"constrained-language"}');
+      return result;
+    }
+  });
+  assert.equal(vault.inspectActive().reason, 'constrained-language');
+  const target = vault.sshTargetFor('testserver', 'test-account');
+  assert.equal(vault.writeTargetEnvelope(target, sshPolicyEnvelope).reason, 'constrained-language');
+});
+
+test('Native Windows account status exposes the PowerShell policy failure and writes to stderr', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-policy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logger = t.mock.method(console, 'error', () => {});
+  const vault = createCredentialVault({
+    platform: 'win32',
+    runSpawn(command, _args, { env }) {
+      assert.equal(command, 'powershell.exe');
+      assert.equal(env.AGY_CRED_OP, 'probe');
+      return { status: 1, stdout: '{"ok":false,"reason":"constrained-language"}' };
+    }
+  });
+  const accounts = createAccountsStore(dir, { vault, home: dir, userDataDir: dir });
+  const state = accounts.list();
+  assert.equal(state.vaultSupported, false);
+  assert.match(state.vaultReason, /ConstrainedLanguage/);
+  assert.throws(() => accounts.prepareAdd(), /ConstrainedLanguage/);
+  assert.equal(logger.mock.callCount(), 1);
+  assert.match(logger.mock.calls[0].arguments[0], /Windows probe failed \(constrained-language\)/);
+});
+
+test('Windows PowerShell DPAPI round trips an SSH envelope in FullLanguage', { skip: process.platform !== 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-dpapi-roundtrip-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const vault = createCredentialVault({ sshEnvelopeDir: dir });
+  const target = vault.sshTargetFor('testserver', 'test-account');
+  const write = vault.writeTargetEnvelope(target, sshPolicyEnvelope);
+  assert.equal(write.ok, true, write.error);
+  const read = vault.readTargetEnvelope(target);
+  assert.equal(read.envelope, sshPolicyEnvelope, read.error);
+  assert.equal(read.hash, write.hash);
+});
+
+test('PowerShell installer entry points only use allowed types and string methods', () => {
+  for (const filename of ['install.ps1', 'uninstall.ps1']) {
+    const source = readFileSync(new URL(`../${filename}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /\]\s*::|\b(?:Add-Type|New-Object|Invoke-Expression)\b/i);
+    assert.ok([...source.matchAll(/\.([\w]+)\s*\(/g)].every(([, name]) => name === 'Trim'));
+  }
+  const installer = readFileSync(new URL('../install.ps1', import.meta.url), 'utf8');
+  assert.match(installer, /\$agyAppData=\$env:APPDATA/);
+  assert.match(installer, /if\(-not \$agyAppData\)\{\$agyAppData=Join-Path \$env:USERPROFILE 'AppData\\Roaming'\}/);
+});
+
+test('PowerShell installer and uninstaller find bundled Node under ConstrainedLanguage', { skip: process.platform !== 'win32' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-install-policy-'));
+  try {
+    const appData = join(dir, 'custom roaming');
+    const userProfile = join(dir, 'test user');
+    for (const roaming of [appData, join(userProfile, 'AppData', 'Roaming')]) {
+      const runtimeDir = join(roaming, 'Antigravity', 'bin');
+      mkdirSync(runtimeDir, { recursive: true });
+      writeFileSync(join(runtimeDir, 'agy-node.cmd'), `@"${process.execPath}" %*\r\n`);
+    }
+    mkdirSync(join(dir, 'scripts'));
+    for (const action of ['install', 'uninstall']) {
+      copyFileSync(new URL(`../${action}.ps1`, import.meta.url), join(dir, `${action}.ps1`));
+      writeFileSync(join(dir, 'scripts', `${action}.mjs`), `console.log(${JSON.stringify(action)}, process.argv[2])`);
+    }
+    const powershell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    for (const [action, roaming] of [['install', appData], ['uninstall', '']]) {
+      const script = `${constrainPowerShell}\n& $env:AGY_TEST_INSTALLER -Arguments 'example argument'`;
+      const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8', timeout: 12000,
+        env: { ...process.env, PATH: '', APPDATA: roaming, USERPROFILE: userProfile, AGY_TEST_INSTALLER: join(dir, `${action}.ps1`) }
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), `${action} example argument`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Windows async probe coalesces forced calls and inspection sends literal targets in one batch', async () => {
+  let releaseProbe;
+  const probeGate = new Promise(resolve => { releaseProbe = resolve; });
+  const calls = [];
+  const vault = createCredentialVault({
+    platform: 'win32', wsl: false,
+    runSpawn() { assert.fail('Unexpected synchronous PowerShell call'); },
+    async runSpawnAsync(command, args, opts) {
+      assert.equal(command, 'powershell.exe');
+      const op = opts.env.AGY_CRED_OP;
+      calls.push(op);
+      if (op === 'probe') {
+        await probeGate;
+        return { status: 0, stdout: '{"ok":true}' };
+      }
+      const targets = JSON.parse(opts.input);
+      assert.deepEqual(targets, [ACTIVE_TARGET, "literal'$(Get-Date)"]);
+      assert.equal(args.at(-1).includes(targets[1]), false);
+      return { status: 0, stdout: JSON.stringify({ ok: true, items: [
+        { ok: true, exists: true, hash: 'AABBCCDDEEFF', email: 'ALPHA@EXAMPLE.COM', refreshHash: '0123456789AB' },
+        { ok: false, error: 'read failed: 5' }
+      ] }) };
+    }
+  });
+  const first = vault.probeAsync();
+  assert.equal(vault.probeAsync({ force: true }), first);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['probe']);
+  releaseProbe();
+  assert.equal((await first).supported, true);
+  assert.equal(vault.probe().supported, true);
+  const batch = await vault.inspectManyAsync([ACTIVE_TARGET, "literal'$(Get-Date)", ACTIVE_TARGET]);
+  assert.deepEqual(calls, ['probe', 'inspect-many']);
+  assert.deepEqual(batch.get(ACTIVE_TARGET), { exists: true, hash: 'AABBCCDDEEFF', email: 'alpha@example.com', refreshHash: '0123456789ab' });
+  assert.equal(batch.get("literal'$(Get-Date)").unavailable, true);
+});
+
+test('Windows PowerShell batch inspection leaves the Node event loop responsive', { skip: process.platform !== 'win32' }, async () => {
+  const vault = createCredentialVault({ platform: 'win32', wsl: false });
+  const targets = [vaultTargetFor(`acct-${randomUUID()}`), vaultTargetFor(`acct-${randomUUID()}`)];
+  const pending = vault.inspectManyAsync(targets);
+  const winner = await Promise.race([pending.then(() => 'batch'), new Promise(resolve => setImmediate(() => resolve('event loop')))]);
+  assert.equal(winner, 'event loop');
+  const result = await pending;
+  for (const target of targets) assert.deepEqual(result.get(target), { exists: false, hash: '' });
+  assert.deepEqual((await vault.inspectManyAsync([targets[0]])).get(targets[0]), { exists: false, hash: '' });
+});
+
+const jwtFor = (email, alg = 'RS256') => [
+  Buffer.from(JSON.stringify({ alg })).toString('base64url'),
+  Buffer.from(JSON.stringify({ email })).toString('base64url'),
+  'c2ln'
+].join('.');
+
+test('JWT fallback is bounded, canonical and marked as unverified in local and SSH credentials', () => {
+  const token = jwtFor('First.Last+tag@Example.com');
+  assert.equal(extractJwtEmail(token), 'first.last+tag@example.com');
+  for (const candidate of [token.slice(0, -1), `${token}=`, `${token}.extra`, `.${token}`,
+    jwtFor('bad..email@example.com'), jwtFor('bad@example-.com'), jwtFor(' user@example.com'),
+    jwtFor('user@example.com', 'none'), jwtFor('user@example.com').replace(/[^.]+$/, 'a'.repeat(16384))]) {
+    assert.equal(extractJwtEmail(candidate), '');
+  }
+  const extractRemote = text => extractStandaloneOAuthEnvelopeMeta(JSON.stringify({
+    v: 1, token: Buffer.from(text).toString('base64'), scope: null
+  }));
+  for (const extract of [extractCredentialMeta, extractRemote]) {
+    const fallback = extract(JSON.stringify({ id_token_email: ' ', token: { id_token: token } }));
+    assert.equal(fallback.email, 'first.last+tag@example.com');
+    assert.equal(fallback.emailSource, 'unverified-jwt');
+    const explicit = extract(JSON.stringify({ id_token_email: 'FIRST.LAST+tag@example.com', id_token: token }));
+    assert.equal(explicit.email, 'first.last+tag@example.com');
+    assert.equal(explicit.emailSource, undefined);
+    assert.equal(extract(JSON.stringify({ id_token_email: 'malformed', id_token: token })).email, '');
+  }
+});
+
+test('Issue #405: conflicting local JWT email cannot authorize credential backup or restore', () => {
+  const id_token_email = 'Saved@Example.com';
+  const id_token = jwtFor('Other@Example.com');
+  const refresh_token = 'fixture-refresh';
+  const refreshHash = createHash('sha256').update(refresh_token).digest('hex').slice(0, 12);
+  const conflict = { email: '', refreshHash, emailConflict: true };
+  const direct = JSON.stringify({ id_token_email, id_token, refresh_token });
+  const nested = JSON.stringify({ id_token_email, token: { id_token, refresh_token } });
+  const encoded = JSON.stringify({ id_token_email, refresh_token, token: Buffer.from(JSON.stringify({ id_token })).toString('base64') });
+  const wrapped = `go-keyring-base64:${Buffer.from(direct).toString('base64')}`;
+  for (const payload of [direct, nested, encoded, wrapped]) {
+    assert.deepEqual(extractCredentialMeta(payload), conflict);
+    assert.equal(extractCredentialEmail(payload), '');
+  }
+  for (const token of [jwtFor('SAVED@example.com'), 'malformed-jwt']) {
+    assert.deepEqual(extractCredentialMeta(JSON.stringify({ id_token_email, id_token: token, refresh_token })),
+      { email: 'saved@example.com', refreshHash });
+  }
+
+  const vault = createCredentialVault({
+    platform: 'darwin',
+    runSpawn(cmd, args) {
+      if (cmd === '/usr/bin/osascript') return { status: 1 };
+      if (args.includes('-w')) return { status: 0, stdout: Buffer.from(wrapped) };
+      assert.fail('Conflicting credential must not be written');
+    }
+  });
+  const info = vault.inspectActive();
+  assert.equal(info.exists, true);
+  assert.equal(info.emailConflict, true);
+  assert.equal(info.email, undefined);
+  assert.equal(info.refreshHash, refreshHash);
+  for (const expectedEmail of ['', id_token_email, 'other@example.com']) {
+    for (const op of ['saveActiveTo', 'restoreToActive']) {
+      const result = vault[op]('acct-test', { expectedEmail });
+      assert.equal(result.ok, false);
+      assert.equal(result.mismatch, true);
+      assert.equal(result.actualEmail, '');
+      assert.ok(!JSON.stringify(result).includes(id_token));
+      assert.ok(!JSON.stringify(result).includes(refresh_token));
+    }
+  }
+});
+
+test('dictation cleanup follows the migrated account directory and preserves unrelated files', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dictation-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home'), migrated = join(root, 'custom-data');
+  mkdirSync(home);
+  mkdirSync(migrated);
+  symlinkSync(migrated, join(home, '.gemini'), process.platform === 'win32' ? 'junction' : 'dir');
+  const token = join(migrated, 'jetski-standalone-oauth-token');
+  writeFileSync(token, 'fixture');
+  const other = join(migrated, 'other');
+  writeFileSync(other, 'keep');
+  clearStandaloneDictationToken(home);
+  clearStandaloneDictationToken(home);
+  assert.deepEqual(readdirSync(migrated), ['other']);
+  assert.equal(readFileSync(other, 'utf8'), 'keep');
 });

@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import {
   validateRelaunchJob,
@@ -14,7 +15,8 @@ import {
   listWindowsCredentialWriters,
   verifiedSwitchProfileDir,
   buildCleanTargetEnv,
-  runRelaunchJob
+  runRelaunchJob,
+  runRelaunchWorkerCli
 } from '../scripts/relaunch-worker.mjs';
 import {
   configureLaunchers,
@@ -112,7 +114,7 @@ test('validateRelaunchJob enforces strict allowlists to prevent LOLBin abuse', (
     // Accept valid credentialSwitch & clearScopePath and reject unsafe/secret variants (Issue #97)
     assert.equal(validateRelaunchJob({
       ...validJob,
-      credentialSwitch: { accountId: 'acct-123_ab', expectedEmail: 'bob@example.com' },
+      credentialSwitch: { accountId: 'acct-123_ab', expectedEmail: 'alice@example.com' },
       clearScopePath: join(root, 'Antigravity', 'credential-user-scope')
     }, { jobPath, now: () => now }).valid, true);
     assert.equal(validateRelaunchJob({
@@ -153,12 +155,16 @@ test('parseTasklistPids excludes self/parent PIDs, buildCleanTargetEnv scrubs ru
   const dirtyBase = {
     PATH: 'C:\\Windows',
     ELECTRON_RUN_AS_NODE: '1',
+    AGY_RELAUNCH_FROM_CMD: '1',
+    AGY_RELAUNCH_DETACH_SELF: '1',
     NODE_OPTIONS: '--inspect',
     ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234',
     ANTIGRAVITY_CSRF_TOKEN: 'tok',
     ANTIGRAVITY_AGENTAPI_EXE: 'C:\\ls.exe',
     ANTIGRAVITY_SIDECAR_TOKEN: 'secret',
+    Http_Proxy: 'http://stale-mixed:9999',
     HTTP_PROXY: 'http://corp:8080',
+    Godebug: 'http2client=0',
     GODEBUG: 'http2client=0'
   };
   const withProxy = buildCleanTargetEnv(dirtyBase, {
@@ -167,10 +173,14 @@ test('parseTasklistPids excludes self/parent PIDs, buildCleanTargetEnv scrubs ru
     proxyEnv: { HTTP_PROXY: 'http://127.0.0.1:7897', AGY_POWERTOOLS_PROXY_SPEC: 'spec' }
   });
   assert.equal(withProxy.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(withProxy.AGY_RELAUNCH_FROM_CMD, undefined);
+  assert.equal(withProxy.AGY_RELAUNCH_DETACH_SELF, undefined);
   assert.equal(withProxy.NODE_OPTIONS, undefined);
   assert.equal(withProxy.ANTIGRAVITY_LS_ADDRESS, undefined);
   assert.equal(withProxy.ANTIGRAVITY_SIDECAR_TOKEN, undefined);
+  assert.equal(withProxy.Http_Proxy, undefined);
   assert.equal(withProxy.HTTP_PROXY, 'http://127.0.0.1:7897');
+  assert.equal(withProxy.Godebug, undefined);
   assert.equal(withProxy.GODEBUG, undefined);
 
   // Disabled proxy clears plugin-managed proxy vars when AGY_POWERTOOLS_PROXY_SPEC is present
@@ -255,19 +265,166 @@ test('parseTasklistPids excludes self/parent PIDs, buildCleanTargetEnv scrubs ru
   }
 });
 
+test('Windows relaunch CLI started by cmd detaches itself and exits before running inline', async t => {
+  const scriptPath = resolve('scripts/relaunch-worker.mjs');
+  const jobPath = resolve('relaunch-job.json');
+  const env = { AGY_RELAUNCH_FROM_CMD: '1', ELECTRON_RUN_AS_NODE: '1' };
+  const unref = t.mock.fn();
+  const spawnProcess = t.mock.fn(() => ({ pid: 1234, unref }));
+  const runJob = t.mock.fn();
+  const exitProcess = t.mock.fn();
+
+  await runRelaunchWorkerCli(scriptPath, {
+    jobPath, platform: 'win32', env, execPath: process.execPath, spawnProcess, runJob, exitProcess
+  });
+
+  assert.deepEqual(spawnProcess.mock.calls.map(call => call.arguments), [
+    [process.execPath, [scriptPath, jobPath], {
+      detached: true, stdio: 'ignore', windowsHide: true, env: { ELECTRON_RUN_AS_NODE: '1' }
+    }]
+  ]);
+  assert.equal(env.AGY_RELAUNCH_FROM_CMD, '1');
+  assert.equal(unref.mock.callCount(), 1);
+  assert.deepEqual(exitProcess.mock.calls.map(call => call.arguments), [[0]]);
+  assert.equal(runJob.mock.callCount(), 0);
+});
+
+test('relaunch CLI runs inline when the cmd marker, Windows platform, or job path is absent', async t => {
+  const scriptPath = resolve('scripts/relaunch-worker.mjs');
+  const jobPath = resolve('relaunch-job.json');
+  const cmdEnv = { AGY_RELAUNCH_FROM_CMD: '1' };
+  const spawnProcess = t.mock.fn();
+  const exitProcess = t.mock.fn();
+  const runJob = t.mock.fn(async path => ({ ok: Boolean(path) }));
+  for (const options of [
+    { platform: 'win32', env: {}, jobPath },
+    { platform: 'linux', env: cmdEnv, jobPath },
+    { platform: 'win32', env: cmdEnv, jobPath: '' }
+  ]) {
+    assert.equal(await runRelaunchWorkerCli(scriptPath, { ...options, spawnProcess, runJob, exitProcess }), options.jobPath ? 0 : 1);
+  }
+  assert.deepEqual(runJob.mock.calls.map(call => call.arguments), [[jobPath], [jobPath], ['']]);
+  assert.equal(spawnProcess.mock.callCount(), 0);
+  assert.equal(exitProcess.mock.callCount(), 0);
+});
+
+test('Windows relaunch CLI falls back inline when the detached spawn throws or returns no PID', async t => {
+  const scriptPath = resolve('scripts/relaunch-worker.mjs');
+  const jobPath = resolve('relaunch-job.json');
+  const failedChild = new EventEmitter();
+  const spawnProcess = t.mock.fn(() => { throw new Error('spawn failed'); });
+  const runJob = t.mock.fn(async () => ({ ok: true }));
+  const exitProcess = t.mock.fn();
+  const options = { platform: 'win32', env: { AGY_RELAUNCH_FROM_CMD: '1' }, jobPath, runJob, exitProcess };
+
+  assert.equal(await runRelaunchWorkerCli(scriptPath, { ...options, spawnProcess }), 0);
+  assert.equal(spawnProcess.mock.callCount(), 1);
+  assert.equal(await runRelaunchWorkerCli(scriptPath, { ...options, spawnProcess: () => failedChild }), 0);
+  assert.equal(failedChild.emit('error', new Error('spawn ENOENT')), true);
+  assert.deepEqual(runJob.mock.calls.map(call => call.arguments), [[jobPath], [jobPath]]);
+  assert.equal(exitProcess.mock.callCount(), 0);
+});
+
+test('Windows relaunch CLI with AGY_RELAUNCH_DETACH_SELF double-forks to survive Antigravity 2.38+ taskkill /T /F (Issue #399)', async t => {
+  const scriptPath = resolve('scripts/relaunch-worker.mjs');
+  const jobPath = resolve('relaunch-job.json');
+  const env = { AGY_RELAUNCH_DETACH_SELF: '1', ELECTRON_RUN_AS_NODE: '1' };
+  const unref = t.mock.fn();
+  const spawnProcess = t.mock.fn(() => ({ pid: 5678, unref }));
+  const runJob = t.mock.fn();
+  const exitProcess = t.mock.fn();
+
+  await runRelaunchWorkerCli(scriptPath, {
+    jobPath, platform: 'win32', env, execPath: process.execPath, spawnProcess, runJob, exitProcess
+  });
+
+  assert.deepEqual(spawnProcess.mock.calls.map(call => call.arguments), [
+    [process.execPath, [scriptPath, jobPath], {
+      detached: true, stdio: 'ignore', windowsHide: true, env: { ELECTRON_RUN_AS_NODE: '1' }
+    }]
+  ]);
+  assert.equal(unref.mock.callCount(), 1);
+  assert.deepEqual(exitProcess.mock.calls.map(call => call.arguments), [[0]]);
+  assert.equal(runJob.mock.callCount(), 0);
+});
+
+test('live Windows double-forked relaunch grandchild survives ancestor taskkill /T /F (Issue #399)', { skip: process.platform !== 'win32' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-win-399-'));
+  let grandchildPid = 0;
+  try {
+    const pidFile = join(root, 'grandchild.pid');
+    const doneFile = join(root, 'grandchild.done');
+    const workerStub = join(root, 'worker-stub.mjs');
+    const workerUrl = new URL('../lib/relaunch-worker.mjs', import.meta.url).href;
+    writeFileSync(workerStub, `
+      import { writeFileSync } from 'node:fs';
+      import { fileURLToPath } from 'node:url';
+      import { runRelaunchWorkerCli } from ${JSON.stringify(workerUrl)};
+      await runRelaunchWorkerCli(fileURLToPath(import.meta.url), {
+        jobPath: ${JSON.stringify(pidFile)},
+        runJob: async () => {
+          writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+          await new Promise(r => setTimeout(r, 900));
+          writeFileSync(${JSON.stringify(doneFile)}, 'survived');
+          return { ok: true };
+        }
+      });
+    `);
+    const ancestor = spawn(process.execPath, ['-e', `
+      const { spawn } = require('node:child_process');
+      const child = spawn(process.execPath, [${JSON.stringify(workerStub)}, ${JSON.stringify(pidFile)}], {
+        detached: true, stdio: 'ignore', windowsHide: true,
+        env: { ...process.env, AGY_RELAUNCH_DETACH_SELF: '1' }
+      });
+      child.unref();
+      setInterval(() => {}, 1000);
+    `], { stdio: 'ignore', windowsHide: true });
+    try {
+      const deadline = Date.now() + 6000;
+      while (!existsSync(pidFile) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 40));
+      }
+      assert.equal(existsSync(pidFile), true, 'grandchild should start and write its pid');
+      grandchildPid = Number(readFileSync(pidFile, 'utf8').trim());
+      assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+      // Wait briefly so intermediate child finishes exiting, then kill ancestor tree exactly like Antigravity 2.38.0
+      await new Promise(r => setTimeout(r, 150));
+      spawnSync('taskkill', ['/PID', String(ancestor.pid), '/T', '/F'], { windowsHide: true });
+      const doneDeadline = Date.now() + 6000;
+      while (!existsSync(doneFile) && Date.now() < doneDeadline) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+      assert.equal(existsSync(doneFile), true, 'double-forked grandchild must survive ancestor taskkill /T /F');
+      assert.equal(readFileSync(doneFile, 'utf8'), 'survived');
+    } finally {
+      try { process.kill(ancestor.pid); } catch {}
+      if (grandchildPid) try { process.kill(grandchildPid); } catch {}
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the relaunch batch file sets the cmd marker before selecting a worker runtime', () => {
+  const cmd = readFileSync(new URL('../scripts/relaunch-antigravity.cmd', import.meta.url), 'utf8');
+  assert.match(cmd, /^set "AGY_RELAUNCH_FROM_CMD=1"\r?\nwhere node\.exe/m);
+});
+
 test('live Windows relaunch-worker spawns detached target with zero ConPTY leak, verbatim proxy args, env scrubbing, atomic onboarding sync, and intact static scripts', { skip: process.platform !== 'win32' }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-worker-live-win-'));
   let detachedPid = null;
   try {
     const workerFile = resolve('scripts/relaunch-worker.mjs');
     const cmdFile = resolve('scripts/relaunch-antigravity.cmd');
+    const vbsFile = resolve('scripts/relaunch-antigravity.vbs');
     assert.equal(existsSync(workerFile), true);
     assert.equal(existsSync(cmdFile), true);
+    assert.equal(existsSync(vbsFile), false);
 
-    // Verify static .cmd has zero PowerShell and zero hidden/bypass flags
+    // Verify static .cmd has zero PowerShell, zero VBScript/WScript, and zero hidden/bypass flags
     const cmdContent = readFileSync(cmdFile, 'utf8');
     assert.equal(/powershell/i.test(cmdContent), false);
-    assert.equal(/WindowStyle|ExecutionPolicy|WScript\.Shell/i.test(cmdContent), false);
+    assert.equal(/WindowStyle|ExecutionPolicy|WScript|\.vbs/i.test(cmdContent), false);
     assert.ok(cmdContent.includes('relaunch-worker.mjs'));
 
     const jobDir = join(root, 'data');
@@ -442,7 +599,7 @@ test('verifyRelaunchStarted confirms valid ACK, fails closed on timeout with las
 
     // 2. Mismatched nonce or missing ACK times out -> deletes stale job JSON, clears lastRelaunchAt, records lastRelaunchBlockedAt, returns manualRestartRequired
     writeFileSync(join(dataDir, 'relaunch-state.json'), JSON.stringify({ lastRelaunchAt: 1_759_999_999_000 }));
-    writeFileSync(jobPath, '{"format":1}');
+    writeFileSync(jobPath, JSON.stringify({ format: 1, nonce }));
     writeFileSync(ackPath, JSON.stringify({ nonce: 'wrong-nonce-value-1234', pid: 111 }));
     const blockedNow = 1_760_000_000_000;
     const blockedRes = await verifyRelaunchStarted(
@@ -827,7 +984,7 @@ test('relaunch-worker stops sibling language_server.exe, runs post-exit credenti
     assert.equal(ack2c.restoreFailed, true);
     assert.equal(ack2c.reason, 'elevated-process-running');
 
-    // 3a. credentialSwitch restore mismatch -> fail closed without spawning
+    // 3a. Restore mismatch does not switch credentials, but must reopen the desktop
     const jobPath3 = join(root, 'job3.json');
     const ackPath3 = join(root, 'ack3.json');
     const nonce3 = '32345678-1234-1234-1234-1234567890ab';
@@ -854,11 +1011,13 @@ test('relaunch-worker stops sibling language_server.exe, runs post-exit credenti
       postExitSettleMs: 5,
       verifyDelayMs: 5
     });
-    assert.equal(res3.ok, false);
+    assert.equal(res3.ok, true);
+    assert.equal(res3.restoreFailed, true);
     assert.equal(res3.reason, 'credential-mismatch');
-    assert.equal(spawnCalled3, 0);
+    assert.equal(spawnCalled3, 1);
     const ack3 = JSON.parse(readFileSync(ackPath3, 'utf8'));
-    assert.equal(ack3.ok, false);
+    assert.equal(ack3.ok, true);
+    assert.equal(ack3.restoreFailed, true);
     assert.equal(ack3.reason, 'credential-mismatch');
 
     // 3b. credentialSwitch transient (non-mismatch) restore error -> log restore err, STILL spawn IDE so it is never stranded, write restoreFailed: true in ACK
@@ -901,7 +1060,7 @@ test('relaunch-worker stops sibling language_server.exe, runs post-exit credenti
     const ack3b = JSON.parse(readFileSync(ackPath3b, 'utf8'));
     assert.equal(ack3b.ok, true);
     assert.equal(ack3b.restoreFailed, true);
-    assert.match(readFileSync(logPath3b, 'utf8'), /restore err: credman transient busy/);
+    assert.match(readFileSync(logPath3b, 'utf8'), /restore failed: credential-switch-failed/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1073,7 +1232,7 @@ test('PR #102: relaunch-worker catches language_server_windows_x64.exe & agy.exe
     writeFileSync(jobPath, JSON.stringify(baseJob));
     let writerChecks = 0;
     let restoredOpts = null;
-    let spawnedEnv = null;
+    let spawnedEnv = null, spawnedArgs = null;
     const okRes = await runRelaunchJob(jobPath, {
       env: { APPDATA: root, ANTIGRAVITY_USER_DATA_DIR: explorerProfile },
       listTargetPids: () => [],
@@ -1084,9 +1243,11 @@ test('PR #102: relaunch-worker catches language_server_windows_x64.exe & agy.exe
         restoreToActive(accountId, opts) {
           restoredOpts = { accountId, ...opts };
           return { ok: true };
-        }
+        },
+        inspectActive: () => ({ exists: true, email: 'beta@example.com', hash: expectedHash })
       },
-      spawnProcess: (_cmd, _args, opts) => {
+      spawnProcess: (_cmd, args, opts) => {
+        spawnedArgs = args;
         spawnedEnv = opts.env;
         return { pid: process.pid, on() {}, unref() {} };
       },
@@ -1100,6 +1261,7 @@ test('PR #102: relaunch-worker catches language_server_windows_x64.exe & agy.exe
     assert.equal(okRes.appliedSwitchId, switchId);
     assert.deepEqual(restoredOpts, { accountId: 'acct-beta', expectedEmail: 'beta@example.com', expectedHash });
     assert.equal(spawnedEnv.ANTIGRAVITY_USER_DATA_DIR, canonicalProfile);
+    assert.ok(spawnedArgs.includes('--user-data-dir=' + canonicalProfile));
     assert.equal(existsSync(customScope), false);
     assert.equal(readFileSync(explorerScope, 'utf8'), 'keep-explorer-scope');
     assert.equal(JSON.parse(readFileSync(ackPath, 'utf8')).appliedSwitchId, switchId);
@@ -1423,4 +1585,188 @@ test('Issue #113: validateRelaunchJob accepts safe --wsl-distro and boolean wslM
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Windows deferred switch verifies readback, clears only the pinned scope and claims a Junction-aliased job once', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-worker-verified-switch-'));
+  try {
+    const data = join(root, 'data-real');
+    const alias = join(root, 'data-alias');
+    const profile = join(root, 'profile-real');
+    const profileAlias = join(root, 'profile-alias');
+    mkdirSync(data);
+    mkdirSync(profile);
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    symlinkSync(data, alias, linkType);
+    symlinkSync(profile, profileAlias, linkType);
+    const profileDir = verifiedSwitchProfileDir(profile);
+    const accountsPath = join(data, 'accounts.json');
+    const target = join(root, 'Antigravity.exe');
+    const jobPath = join(alias, 'relaunch-job.json');
+    const ackPath = join(data, 'relaunch-ack.json');
+    const scopePath = join(profileDir, 'credential-user-scope');
+    const storagePath = join(profileDir, 'app_storage.json');
+    const logPath = join(alias, 'relaunch-antigravity.log');
+    const dbPath = join(profileDir, 'state.vscdb');
+    const switchId = '11111111-2222-4333-8444-555555555555';
+    const nonce = 'abcdefab-abcd-abcd-abcd-abcdefabcdef';
+    const credentialSwitch = { accountId: 'acct-b', expectedEmail: 'beta@example.test', expectedHash: 'abcdef123456', switchId };
+    writeFileSync(target, 'fixture');
+    writeFileSync(dbPath, 'unrelated desktop state');
+    writeFileSync(accountsPath, JSON.stringify({
+      accounts: [{ id: 'acct-b', email: credentialSwitch.expectedEmail, hasCredential: true, credHash: credentialSwitch.expectedHash }],
+      pendingSwitch: { switchId, targetId: 'acct-b', profileDir: profileAlias }
+    }));
+    const job = {
+      format: 1, nonce, requestedAt: Date.now(), target, args: [], ackPath, logPath, profileDir, credentialSwitch,
+      clearScopePath: join(profileAlias, 'credential-user-scope'),
+      onboardingSync: { email: credentialSwitch.expectedEmail, isGcpTos: true, appStoragePath: join(profileAlias, 'app_storage.json') }
+    };
+    const receipt = () => JSON.parse(readFileSync(ackPath, 'utf8'));
+    writeFileSync(jobPath, JSON.stringify(job));
+    writeFileSync(scopePath, 'previous scope');
+    writeFileSync(storagePath, '\uFEFF' + JSON.stringify({ unrelated: 42 }));
+    const events = [];
+    let oldMain = true;
+    let mode = 'mismatch';
+    const deps = {
+      listTargetPids: () => oldMain ? [98701] : [], listLanguageServerPids: () => [],
+      gracefulClosePid: () => { oldMain = false; events.push('exit'); },
+      listWriterPids: () => [],
+      vault: {
+        backend: 'win32-credman',
+        restoreToActive: () => {
+          assert.equal(oldMain, false);
+          events.push('restore');
+          return { ok: true };
+        },
+        inspectActive: () => {
+          events.push('readback');
+          if (mode === 'blocked-cleanup') {
+            rmSync(scopePath);
+            mkdirSync(scopePath);
+          }
+          return { exists: true, email: 'BETA@example.test', hash: mode === 'mismatch' ? '000000000000' : 'ABCDEF123456' };
+        }
+      },
+      spawnProcess: () => {
+        events.push('launch');
+        if (mode === 'ok') {
+          assert.equal(existsSync(scopePath), false, 'credential-user-scope should be cleared');
+          const storage = JSON.parse(readFileSync(storagePath, 'utf8'));
+          assert.equal(storage['agy.onboarding.lastLoginUsername'], 'beta@example.test');
+          assert.equal(storage.unrelated, 42);
+        }
+        return { pid: process.pid, on() {}, unref() {} };
+      },
+      settleMs: 5, postExitSettleMs: 5, verifyDelayMs: 5
+    };
+    const [result, duplicate] = await Promise.all([runRelaunchJob(jobPath, deps), runRelaunchJob(join(data, 'relaunch-job.json'), deps)]);
+    assert.equal(duplicate.reason, 'job-already-claimed');
+    assert.equal(result.reason, 'credential-readback-mismatch');
+    assert.equal(receipt().failedSwitchId, switchId);
+    assert.equal(receipt().appliedSwitchId, undefined);
+    assert.equal(existsSync(scopePath), true);
+    assert.deepEqual(events, ['exit', 'restore', 'readback', 'launch']);
+    const verifiedFailure = await verifyRelaunchStarted({ scheduled: true, nonce, ackPath });
+    assert.equal(verifiedFailure.scheduled, false);
+    assert.equal(verifiedFailure.reason, 'credential-readback-mismatch');
+
+    mode = 'blocked-cleanup';
+    writeFileSync(jobPath, JSON.stringify(job));
+    assert.equal((await runRelaunchJob(jobPath, deps)).reason, 'profile-cleanup-failed');
+    assert.equal(receipt().appliedSwitchId, undefined);
+    rmSync(scopePath, { recursive: true });
+    writeFileSync(scopePath, 'previous scope');
+
+    mode = 'ok';
+    writeFileSync(jobPath, JSON.stringify(job));
+    assert.equal((await runRelaunchJob(jobPath, deps)).appliedSwitchId, switchId);
+    assert.equal(receipt().appliedSwitchId, switchId);
+    assert.equal(readFileSync(dbPath, 'utf8'), 'unrelated desktop state');
+
+    writeFileSync(jobPath, JSON.stringify(job));
+    const launchFailed = await runRelaunchJob(jobPath, {
+      ...deps, spawnProcess: () => { throw new Error('simulated launch error'); }
+    });
+    assert.equal(launchFailed.reason, 'launch-failed');
+    assert.equal(receipt().appliedSwitchId, switchId);
+    assert.equal(receipt().ok, false);
+    assert.equal((await verifyRelaunchStarted({ scheduled: true, nonce, ackPath })).scheduled, false);
+
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    const outsideAlias = join(data, 'outside-alias');
+    symlinkSync(outside, outsideAlias, linkType);
+    assert.equal(validateRelaunchJob({ ...job, ackPath: join(outsideAlias, 'ack.json') }, { jobPath }).reason, 'ack-path-traversal');
+    assert.equal(validateRelaunchJob({ ...job, ackPath: join(alias, 'relaunch-job.json') }, { jobPath }).reason, 'ack-path-traversal');
+    assert.equal(validateRelaunchJob({ ...job, ackPath: accountsPath }, { jobPath }).reason, 'ack-path-traversal');
+    assert.equal(existsSync(join(outside, 'ack.json')), false);
+
+    // A job that cannot be used has a diagnostic receipt and must never close the desktop.
+    oldMain = true;
+    writeFileSync(jobPath, JSON.stringify({ ...job, args: ['not-a-supported-flag'] }));
+    assert.equal((await runRelaunchJob(jobPath, deps)).reason, 'disallowed-arg');
+    assert.equal(receipt().reason, 'disallowed-arg');
+    assert.equal(oldMain, true);
+
+    writeFileSync(jobPath, JSON.stringify(job));
+    const unavailable = () => { throw new Error('list failed'); };
+    const noProcessList = await runRelaunchJob(jobPath, {
+      ...deps, listTargetPids: unavailable, spawnProcess: () => assert.fail('pre-close failure must do nothing')
+    });
+    assert.equal(noProcessList.reason, 'process-list-unavailable');
+    assert.equal(receipt().state, 'failed');
+    assert.equal(oldMain, true);
+
+    writeFileSync(jobPath, JSON.stringify(job));
+    events.length = 0;
+    const listFailedAfterClose = await runRelaunchJob(jobPath, {
+      ...deps, listTargetPids: () => oldMain ? [98701] : unavailable(),
+      spawnProcess: () => { events.push('launch'); return { pid: process.pid, on() {}, unref() {} }; }
+    });
+    assert.equal(listFailedAfterClose.reason, 'process-list-unavailable');
+    assert.deepEqual(events, ['exit', 'launch']);
+    assert.equal(receipt().failedSwitchId, switchId);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('credential switch process discovery never uses an unscoped PID list after an owner query fails', () => {
+  const processes = [
+    '"System Idle Process","0","Services","0","8 K"',
+    '"Antigravity.exe","1001","Console","1","250,000 K"',
+    '"Antigravity.exe","1002","Console","2","210,000 K"',
+    '"language_server_windows_x64.exe","2001","Console","2","80,000 K"'
+  ].join('\r\n');
+  const env = { USERNAME: 'Alice.Dev', USERDOMAIN: 'Example' };
+  const enumerate = (env, mode = 'ok') => listWindowsCredentialWriters({
+    requireUser: true, env,
+    runCommand: (_file, args) => {
+      if (!args.includes('/FI')) return { status: 0, stdout: processes };
+      assert.ok(args.includes('USERNAME eq Example\\Alice.Dev'));
+      if (mode === 'error') return { status: 1, stdout: '' };
+      if (mode === 'unexpected') return { status: 0, stdout: 'truncated output' };
+      if (args.includes('IMAGENAME eq Antigravity.exe')) return { status: 0, stdout: processes.split('\r\n')[1] };
+      return { status: 0, stdout: 'INFO: No tasks are running which match the specified criteria.' };
+    }
+  });
+  assert.deepEqual(enumerate(env), [1001]);
+  assert.throws(() => enumerate(env, 'error'), /process-list-unavailable/);
+  assert.throws(() => enumerate(env, 'unexpected'), /process-list-unavailable/);
+  assert.throws(() => enumerate({}), /process-list-unavailable/);
+});
+
+test('relaunch-worker lives in lib/ with zero static relative imports and scripts/relaunch-worker.mjs is a thin CLI wrapper', () => {
+  const libWorkerSrc = readFileSync(resolve('lib/relaunch-worker.mjs'), 'utf8');
+  const scriptWorkerSrc = readFileSync(resolve('scripts/relaunch-worker.mjs'), 'utf8');
+  const accountsSrc = readFileSync(resolve('lib/accounts.mjs'), 'utf8');
+  const launcherSrc = readFileSync(resolve('lib/launcher.mjs'), 'utf8');
+  assert.doesNotMatch(libWorkerSrc, /^\s*import\s[\s\S]*?from\s+['"]\./m, 'lib/relaunch-worker.mjs must remain standalone for WSL %TEMP% copies');
+  assert.match(scriptWorkerSrc, /from\s+['"]\.\.\/lib\/relaunch-worker\.mjs['"]/);
+  assert.doesNotMatch(accountsSrc, /scripts\/relaunch-worker\.mjs/);
+  assert.match(accountsSrc, /from\s+['"]\.\/relaunch-worker\.mjs['"]/);
+  assert.doesNotMatch(launcherSrc, /from\s+['"]\.\.\/scripts\/relaunch-worker\.mjs['"]/);
+  assert.match(launcherSrc, /from\s+['"]\.\/relaunch-worker\.mjs['"]/);
 });

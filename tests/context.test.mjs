@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {contextSnapshot,modelContexts,shortModelName} from '../lib/context.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import {contextGenerations,contextSnapshot,modelContexts,shortModelName} from '../lib/context.mjs';
 const categories=[{key:'messages',label:'Chat Messages',tokens:293170},{key:'tools',label:'Tools',tokens:7336},{key:'system',label:'System Prompt',tokens:12380,children:[{label:'skills',tokens:3678}]}];
 test('provider usage replaces the inflated local estimate from the same generation',()=>{
  const c=contextSnapshot({providerInputTokens:248366,context:{usedTokens:312886,maxTokens:256000,categories}});
@@ -70,4 +70,122 @@ test('contextSnapshot immediately reflects post-compaction estimate when a compl
   assert.equal(after.compactedPending, false);
   assert.equal(after.source, 'provider-usage');
   assert.equal(after.usedTokens, 29170);
+});
+
+test('context selection prefers landed evidence and falls back to the latest client estimate', () => {
+  const estimate = { stepIndices: [], context: { usedTokens: 441594, maxTokens: 512000 } };
+  const olderEstimate = { ...estimate, context: { usedTokens: 440000, maxTokens: 512000 } };
+  const withSteps = { ...olderEstimate, stepIndices: [0] };
+  const withUsage = { stepIndices: [], providerInputTokens: 473560 };
+  assert.deepEqual(contextGenerations([olderEstimate, withSteps, estimate, withUsage, estimate]), [withSteps, withUsage]);
+  const fallback = contextGenerations([olderEstimate, estimate, { stepIndices: [] }]).at(-1);
+  assert.equal(fallback, estimate);
+  assert.equal(contextSnapshot(fallback, 0, { stepIndex: 552 }).source, 'client-estimate');
+});
+
+test('unlanded attempts neither switch the current model nor inflate compaction counts', () => {
+  const modelName = 'Gemini 4 Neon (High)';
+  const landed = { modelName, stepIndices: [548, 549], providerInputTokens: 473560, context: { usedTokens: 440674, maxTokens: 512000 } };
+  const failed = { modelName, stepIndices: [], providerInputTokens: null, context: { usedTokens: 183953, maxTokens: 512000 } };
+  const switched = { ...failed, modelName: 'Gemini 4 Hydrogen (High)' };
+  const next = { ...landed, stepIndices: [554], providerInputTokens: 28000 };
+  const estimateOnly = modelContexts([{ ...failed, context: landed.context }, failed]);
+  assert.equal(estimateOnly.compactions, 0);
+  assert.equal(estimateOnly.models[0].usedTokens, 183953);
+
+  const gens = [landed, failed, switched];
+  const before = modelContexts(gens);
+  assert.equal(before.compactions, 0);
+  assert.deepEqual(before.models.map(m => [m.fullName, m.usedTokens, m.isCurrent]), [[modelName, 473560, true]]);
+
+  const snapshot = contextSnapshot(landed, 0, { stepIndex: 552, summaryTokens: 5731 });
+  const pending = modelContexts(gens, [552], snapshot);
+  assert.equal(pending.compactions, 1);
+  assert.deepEqual(pending.models.map(m => [m.fullName, m.usedTokens, m.isCurrent]), [[modelName, 23731, true]]);
+  const after = modelContexts([...gens, next], [552]);
+  assert.equal(after.compactions, 1);
+  assert.equal(after.models[0].usedTokens, 28000);
+  const inferred = modelContexts([...gens, next], []);
+  assert.equal(inferred.compactions, 1);
+  assert.equal(inferred.models[0].compactions, 1);
+});
+
+test('a canceled planner can identify the execution model without changing current usage', () => {
+  const models = modelContexts([
+    { modelName: 'Orchestrator (Neon)', modelEnum: 1537, stepIndices: [1], providerInputTokens: 100000 },
+    { modelName: 'Gemini 4 Hydrogen (High)', modelEnum: 1669, stepIndices: [2], providerInputTokens: 180000 },
+    { modelName: 'Orchestrator (Neon)', modelEnum: 1537, executionModelEnum: 1669, role: 'planner',
+      stepIndices: [], providerInputTokens: null, context: { usedTokens: 220000 }, error: 'context canceled by user' }
+  ]);
+  assert.equal(models.hasOrchestrator, true);
+  assert.deepEqual(models.models.map(m => [m.shortName, m.role, m.usedTokens, m.isCurrent]), [
+    ['Orchestrator', 'planner', 100000, false],
+    ['Hydrogen', 'execution', 180000, true]
+  ]);
+});
+
+test('Issue #264: contextSnapshot deduplicates skills from System Prompt.children, apportions valid children cleanly, and skips trivial self-duplicates', () => {
+  const gen = {
+    providerInputTokens: 200000,
+    context: {
+      usedTokens: 250000,
+      maxTokens: 256000,
+      categories: [
+        {
+          key: 'messages',
+          label: 'Chat Messages',
+          tokens: 180000,
+          children: [{ label: 'Chat Messages', tokens: 180000 }]
+        },
+        {
+          key: 'tools',
+          label: 'Tools',
+          tokens: 50000,
+          children: [
+            { label: 'builtin_tools', tokens: 30000 },
+            { label: 'mcp_github', tokens: 19999 },
+            { label: 'empty_tool', tokens: 0 },
+            { label: '', tokens: 100 },
+            { label: 'bad_nan', tokens: Number.NaN }
+          ]
+        },
+        {
+          key: 'system',
+          label: 'System Prompt',
+          tokens: 20000,
+          children: [
+            { label: 'skills', tokens: 5000 },
+            { label: 'rules', tokens: 6000 },
+            { label: 'core_prompt', tokens: 9000 }
+          ]
+        }
+      ]
+    }
+  };
+  const snap = contextSnapshot(gen);
+  const byKey = Object.fromEntries(snap.categories.map(c => [c.key, c]));
+
+  // Skills promoted once to top level and strictly stripped from System Prompt.children
+  assert.ok(byKey.skills && byKey.skills.tokens > 0);
+  assert.equal(byKey.system.children.some(ch => ch.label === 'skills'), false);
+  assert.deepEqual(byKey.system.children.map(ch => ch.label), ['core_prompt', 'rules']);
+  assert.equal(byKey.system.children.reduce((sum, ch) => sum + ch.tokens, 0), byKey.system.tokens);
+  assert.equal(byKey.system.children[0].reportedTokens, 9000);
+  assert.equal(byKey.system.children[1].reportedTokens, 6000);
+
+  // Tools preserves valid positive-token children only and reconciles exact sum with parent tokens
+  assert.deepEqual(byKey.tools.children.map(ch => ch.label), ['builtin_tools', 'mcp_github']);
+  assert.equal(byKey.tools.children.reduce((sum, ch) => sum + ch.tokens, 0), byKey.tools.tokens);
+  assert.ok(byKey.tools.children.every(ch => typeof ch.percent === 'number' && ch.percent > 0));
+
+  // Trivial 1-child self-duplicate is skipped (not expandable)
+  assert.deepEqual(byKey.messages.children, []);
+
+  // When System Prompt had ONLY skills as child, System Prompt.children becomes empty []
+  const skillsOnlySnap = contextSnapshot({
+    providerInputTokens: 248366,
+    context: { usedTokens: 312886, maxTokens: 256000, categories }
+  });
+  const sysOnly = skillsOnlySnap.categories.find(c => c.key === 'system');
+  assert.deepEqual(sysOnly.children, []);
 });

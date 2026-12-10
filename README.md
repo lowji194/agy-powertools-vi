@@ -8,12 +8,12 @@
     <a href="https://github.com/lowji194/agy-powertools-vi/releases"><img src="https://img.shields.io/github/v/release/lowji194/agy-powertools-vi?label=Release&color=2563eb" height="20" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/lowji194/agy-powertools-vi?label=License&color=16a34a" height="20" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/Locale-Ti%E1%BA%BFng%20Vi%E1%BB%87t%20(100%25)-e11d48" height="20" alt="Tiếng Việt" />
-    <img src="https://img.shields.io/badge/Antigravity-2.36.0-0f172a" height="20" alt="Antigravity 2.36.0" />
+    <img src="https://img.shields.io/badge/Antigravity-2.39.0-0f172a" height="20" alt="Antigravity 2.39.0" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22.13-339933" height="20" alt="Node.js >= 22.13" />
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20WSL2-475569" height="20" alt="Platform" />
   </p>
   <!-- plugin-badges:end -->
-  <p><a href="https://github.com/WhiteBr1ck/agy-powertools/blob/main/README.md">简体中文 (Gốc)</a> | <a href="docs/README_ZH_TW.md">繁體中文</a> | <a href="README_EN.md">English</a> | <a href="docs/README_FR.md">Français</a> | <a href="docs/README_JA.md">日本語</a> | <a href="docs/README_KO.md">한국어</a> | <a href="docs/README_DE.md">Deutsch</a> | <a href="docs/README_ES.md">Español</a> | <a href="docs/README_RU.md">Русский</a> | <strong>Tiếng Việt</strong> | <a href="docs/README_PT_BR.md">Português (BR)</a> | <a href="docs/README_TR.md">Türkçe</a></p>
+  <p><a href="https://github.com/WhiteBr1ck/agy-powertools/blob/main/README.md">简体中文 (Gốc)</a> | <a href="docs/README_ZH_TW.md">繁體中文</a> | <a href="README_EN.md">English</a> | <a href="docs/README_FR.md">Français</a> | <a href="docs/README_JA.md">日本語</a> | <a href="docs/README_KO.md">한국어</a> | <a href="docs/README_DE.md">Deutsch</a> | <a href="docs/README_ES.md">Español</a> | <a href="docs/README_RU.md">Русский</a> | <strong>Tiếng Việt</strong> | <a href="docs/README_PT_BR.md">Português (BR)</a> | <a href="docs/README_TR.md">Türkçe</a> | <a href="docs/README_TH.md">ไทย</a></p>
   <p>
     <a href="#cai-dat-nhanh">Cài đặt nhanh</a> |
     <a href="#anh-chup-man-hinh">Ảnh chụp màn hình</a> |

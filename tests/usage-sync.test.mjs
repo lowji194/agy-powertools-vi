@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,6 +18,7 @@ import {
   formatSyncWriteError,
   preparePeerRequests,
   readPeerSnapshots,
+  readPeerSnapshotsAsync,
   resolveSyncDir,
   sanitizePeerRequest,
   SYNC_FORMAT,
@@ -124,6 +128,7 @@ test('multi-machine sync merges 3 machines sharing one accountEmail, deduplicate
     const pc2Requests = preparePeerRequests([
       {
         id: 'req-pc2-work',
+        source: 'cli',
         conversationId: 'conv-work-1',
         timestampMs: nowMs - 30000,
         model: 'Gemini 4 Carbon (High)',
@@ -178,12 +183,15 @@ test('multi-machine sync merges 3 machines sharing one accountEmail, deduplicate
     });
 
     const remoteBridge = {
-      async dashboard(host) {
+      async dashboard(host, { includeCli }) {
         assert.equal(host, 'nas');
+        assert.equal(includeCli, settings.get().includeCliUsage);
         return {
+          remoteAccount: { email: 'user@example.com', tokenMtimeMs: nowMs - 60000 },
           requests: [
             {
               id: 'req-nas-1',
+              source: 'cli',
               conversationId: 'nas-conv-1',
               timestampMs: nowMs - 15000,
               model: 'Gemini 4 Neon (High)',
@@ -221,6 +229,8 @@ test('multi-machine sync merges 3 machines sharing one accountEmail, deduplicate
     const dupRow = merged.requests.find(r => r.id === 'req-pc1-desktop');
     assert.equal(dupRow.inputTokens, 1000);
     assert.equal(dupRow.isRemotePeer, false);
+    assert.equal(dupRow.source, 'app');
+    assert.ok(merged.requests.filter(r => r.id !== dupRow.id).every(r => r.source === 'cli'));
 
     // Every request across all 3 devices keeps accountEmail 'user@example.com'
     for (const r of merged.requests) {
@@ -236,6 +246,7 @@ test('multi-machine sync merges 3 machines sharing one accountEmail, deduplicate
     assert.ok(peerRetryErr);
     assert.equal(peerRetryErr.status, 'error');
     assert.equal(peerRetryErr.deviceName, 'PC-Boulot');
+    assert.ok(merged.errors.every(e => e.source === 'cli'));
 
     // Local snapshot file was exported to sharedSyncDir without overwriting again when unchanged
     const pc1Id = coordinator.identity().deviceId;
@@ -245,11 +256,24 @@ test('multi-machine sync merges 3 machines sharing one accountEmail, deduplicate
     assert.equal(exportedPayload.schemaVersion, SYNC_SCHEMA_VERSION);
     assert.equal(exportedPayload.deviceName, 'PC-Perso');
     assert.equal(exportedPayload.requests.length, 2);
+    assert.deepEqual(exportedPayload.requests.map(r => r.source), ['cli', 'app']);
 
     const localMtime = statSync(localSnapshotPath).mtimeMs;
     coordinator.mergedDashboard({ maxAgeMs: 5000, activeEmail: 'user@example.com' });
     await coordinator.flushPendingSync();
     assert.equal(statSync(localSnapshotPath).mtimeMs, localMtime);
+
+    settings.set({ includeCliUsage: false });
+    const desktopOnly = coordinator.mergedDashboard({ maxAgeMs: 5000 });
+    assert.deepEqual(desktopOnly.requests.map(r => r.id), ['req-pc1-desktop']);
+    assert.equal(desktopOnly.totalErrors, 0);
+    assert.equal(desktopOnly.devices.find(d => d.deviceName === 'nas').requestCount, 0);
+    await coordinator.flushPendingSync();
+    const desktopSync = await coordinator.syncNow();
+    assert.equal(desktopSync.localRequestCount, 1);
+    assert.equal(desktopSync.sshCollected[0].requestCount, 0);
+    assert.deepEqual(JSON.parse(readFileSync(localSnapshotPath, 'utf8')).requests.map(r => r.source), ['app']);
+    assert.deepEqual(readPeerSnapshots([sharedSyncDir]).requests.filter(r => r.isRemotePeer && r.deviceName === 'nas'), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -262,6 +286,7 @@ test('privacy mode strips error messages, clears retryErrors, and hashes convers
     const prepared = preparePeerRequests([
       {
         id: 'req-err-1',
+        source: 'cli',
         conversationId: 'secret-company-conv-uuid',
         timestampMs: now - 1000,
         model: 'Gemini 4 Carbon (High)',
@@ -282,6 +307,7 @@ test('privacy mode strips error messages, clears retryErrors, and hashes convers
 
     assert.equal(prepared.length, 1);
     assert.equal(prepared[0].status, 'error');
+    assert.equal(prepared[0].source, 'cli');
     assert.equal(prepared[0].error, '');
     assert.deepEqual(prepared[0].retryErrors, []);
     assert.match(prepared[0].conversationId, /^anon-[0-9a-f]{16}$/);
@@ -291,14 +317,16 @@ test('privacy mode strips error messages, clears retryErrors, and hashes convers
       deviceId: 'dev-priv-1234',
       deviceName: 'Work-PC',
       privacyMode: true,
-      requests: prepared,
+      requests: [{ ...prepared[0], error: 'sensitive existing snapshot error', retryErrors: ['sensitive retry'] }],
       now
     });
     writePeerSnapshot(dir, 'device-dev-priv-1234.json', snapshot);
     const read = readPeerSnapshots([dir], { now });
     assert.equal(read.peers.length, 1);
     assert.equal(read.peers[0].privacyMode, true);
+    assert.equal(read.requests[0].source, 'cli');
     assert.equal(read.requests[0].error, '');
+    assert.deepEqual(read.requests[0].retryErrors, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -433,10 +461,25 @@ test('scripts/sync.mjs CLI supports init, set-dir, add-ssh, remove-ssh, sync, st
     const syncRes = await runSyncCli(['sync', '--home', fakeHome, '--email', 'user@example.com', '--json'], { env: {} });
     assert.equal(syncRes.payload.ok, true);
     assert.equal(JSON.stringify(syncRes.payload).includes('\u00b7'), false);
+    const exportRes = await runSyncCli(['export', '--home', fakeHome, '--email', 'user@example.com', '--json'], { env: {} });
+    assert.equal(exportRes.payload.ok, true);
+    assert.equal(exportRes.payload.localRequestCount, 1);
 
     // Multi-account mode enabled in settings must prevent CLI sync from stamping fallback email on unattributed requests
     const dataDir = join(appDataDir, 'plugin_data', 'agy-powertools');
-    createSettingsStore(dataDir).set({ multiAccount: true });
+    const cliDataDir = join(root, 'custom-cli-profile');
+    seedConversationDb(cliDataDir, 'cli-session', {
+      requestId: 'req-agy-cli', model: 'Gemini 4 Flash', inTok: 100, cacheTok: 0, outTok: 20,
+      sec: Math.floor(Date.now() / 1000) - 30
+    });
+    const options = ['export', '--home', fakeHome, '--json'];
+    const env = { ANTIGRAVITY_CLI_DATA_DIR: cliDataDir };
+    assert.equal((await runSyncCli(options, { env })).payload.localRequestCount, 2);
+    const settings = createSettingsStore(dataDir);
+    settings.set({ includeCliUsage: false, multiAccount: true });
+    const disabledExport = (await runSyncCli(options, { env })).payload;
+    assert.equal(disabledExport.localRequestCount, 1);
+    assert.deepEqual(JSON.parse(readFileSync(disabledExport.exported.path, 'utf8')).requests.map(r => r.source), ['app']);
     const multiRes = await runSyncCli(['sync', '--home', fakeHome, '--json'], { env: {} });
     assert.equal(multiRes.payload.ok, true);
 
@@ -449,6 +492,298 @@ test('scripts/sync.mjs CLI supports init, set-dir, add-ssh, remove-ssh, sync, st
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('CLI saves disabled folder and SSH settings without publishing or starting SSH', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-cli-disabled-'));
+  const appDataDir = join(root, 'app-data');
+  const dataDir = join(root, 'plugin-data');
+  const syncDir = join(root, 'shared');
+  const settings = createSettingsStore(dataDir);
+  const options = ['--home', root, '--data-dir', dataDir, '--app-data-dir', appDataDir, '--json'];
+  const spawn = t.mock.method(childProcess, 'spawn', () => { throw new Error('Unexpected SSH spawn'); });
+  syncBuiltinESMExports();
+  try {
+    ensureDeviceIdentity(dataDir);
+    settings.set({ syncEnabled: true, syncSshHosts: 'existing-host' });
+
+    const { payload: folder } = await runSyncCli(['set-dir', syncDir, '--disable', ...options], { env: {} });
+    assert.deepEqual(Object.keys(folder).sort(), ['command', 'ok', 'status']);
+    assert.equal(folder.ok, true);
+    assert.equal(folder.command, 'set-dir');
+    assert.equal(folder.status.enabled, false);
+    assert.equal(settings.get().syncDir, syncDir);
+    assert.equal(settings.get().syncEnabled, false);
+
+    settings.set({ syncEnabled: true });
+    const { payload: ssh } = await runSyncCli(['add-ssh', 'new-host', '--disable', ...options], { env: {} });
+    assert.deepEqual(Object.keys(ssh).sort(), ['command', 'ok', 'status']);
+    assert.equal(ssh.ok, true);
+    assert.equal(ssh.command, 'add-ssh');
+    assert.equal(ssh.status.enabled, false);
+    assert.deepEqual(ssh.status.sshHosts, ['existing-host', 'new-host']);
+    assert.equal(settings.get().syncSshHosts, 'existing-host, new-host');
+    assert.equal(settings.get().syncEnabled, false);
+
+    for (const command of ['sync', 'export']) {
+      const { payload } = await runSyncCli([command, ...options], { env: {} });
+      assert.equal(payload.command, command);
+      assert.equal(payload.ok, false);
+      assert.equal(payload.skipped, true);
+      assert.equal(payload.status.enabled, false);
+      assert.match(payload.status.lastError, /disabled/i);
+    }
+    assert.equal(spawn.mock.callCount(), 0);
+    assert.equal(statSafeExists(syncDir), false);
+    assert.equal(statSafeExists(join(dataDir, 'sync-peers')), false);
+  } finally {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('syncNow skips disabled sync before reading telemetry or connecting to SSH', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-disabled-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const syncDir = join(root, 'shared');
+  const dataDir = join(root, 'plugin-data');
+  ensureDeviceIdentity(dataDir);
+  const appDataDirGetter = t.mock.fn(() => '');
+  const dashboard = t.mock.fn(async () => ({ requests: [] }));
+  const coordinator = createUsageSyncCoordinator({
+    dataDir,
+    appDataDirGetter,
+    settingsGetter: () => ({ syncEnabled: false, syncDir, syncSshHosts: 'nas' }),
+    remoteBridge: { dashboard },
+    env: {},
+    home: root
+  });
+
+  const result = await coordinator.syncNow();
+  assert.equal(result.ok, false);
+  assert.equal(result.skipped, true);
+  assert.equal(result.status.enabled, false);
+  assert.equal(result.status.lastSyncedAtMs, 0);
+  assert.deepEqual(result.sshCollected, []);
+  assert.equal(appDataDirGetter.mock.callCount(), 0);
+  assert.equal(dashboard.mock.callCount(), 0);
+  assert.equal(statSafeExists(syncDir), false);
+  assert.equal(statSafeExists(join(dataDir, 'sync-peers')), false);
+});
+
+for (const change of ['disabling sync', 'enabling privacy', 'excluding CLI usage']) {
+  test(`manual and background exports serialize when ${change}`, { timeout: 5000 }, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-sync-export-race-'));
+    const dataDir = join(root, 'plugin-data');
+    const appDataDir = join(root, 'app-data');
+    const syncDir = join(root, 'shared');
+    const settings = createSettingsStore(dataDir);
+    const staged = Promise.withResolvers();
+    const releaseWrite = Promise.withResolvers();
+    const originalWrite = fsPromises.writeFile;
+    const writes = [];
+    const rename = t.mock.method(fsPromises, 'rename');
+    const deviceFilePrefix = join(syncDir, 'device-');
+    const publishedSnapshots = () => rename.mock.calls.filter(({ arguments: [, target] }) =>
+      target.startsWith(deviceFilePrefix) && target.endsWith('.json'));
+    const write = t.mock.method(fsPromises, 'writeFile', async (path, contents, options) => {
+      await originalWrite(path, contents, options);
+      if (!path.startsWith(syncDir) || !path.endsWith('.tmp')) return;
+      writes.push(JSON.parse(contents));
+      if (writes.length === 1) {
+        staged.resolve();
+        await releaseWrite.promise;
+      }
+    });
+    syncBuiltinESMExports();
+    const emailAt = t.mock.fn(() => '');
+    const coordinator = createUsageSyncCoordinator({
+      dataDir,
+      appDataDirGetter: () => appDataDir,
+      settingsGetter: () => settings.get(),
+      quotaTracker: { emailAt },
+      env: { ANTIGRAVITY_CLI_DATA_DIR: join(root, 'cli-data') },
+      home: root
+    });
+    let manual;
+    try {
+      settings.set({ syncEnabled: true, syncDir });
+      seedConversationDb(appDataDir, 'private-conversation', {
+        requestId: 'private-request',
+        model: 'Gemini 4 Flash',
+        inTok: 100,
+        cacheTok: 200,
+        outTok: 50,
+        sec: Math.floor(Date.now() / 1000) - 60
+      });
+      seedConversationDb(join(root, 'cli-data'), 'cli-conversation', {
+        requestId: 'cli-request', model: 'Gemini 4 Flash', inTok: 10, cacheTok: 0, outTok: 10,
+        sec: Math.floor(Date.now() / 1000) - 120
+      });
+      coordinator.mergedDashboard();
+      await staged.promise;
+      assert.equal(writes[0].requests[0].conversationId, 'private-conversation');
+      assert.deepEqual(writes[0].requests.map(r => r.source), ['app', 'cli']);
+
+      if (change === 'enabling privacy') settings.set({ syncPrivacyMode: true });
+      if (change === 'excluding CLI usage') settings.set({ includeCliUsage: false });
+      const beforeManual = emailAt.mock.callCount();
+      manual = coordinator.syncNow();
+      await Promise.resolve();
+      assert.equal(emailAt.mock.callCount(), beforeManual, 'manual snapshot must wait for the staged background write');
+      if (change === 'disabling sync') settings.set({ syncEnabled: false });
+
+      releaseWrite.resolve();
+      const result = await manual;
+      await coordinator.flushPendingSync();
+      const files = readdirSync(syncDir);
+      if (change === 'disabling sync') {
+        assert.equal(result.skipped, true);
+        assert.equal(result.status.enabled, false);
+        assert.equal(result.status.lastSyncedAtMs, 0);
+        assert.equal(writes.length, 1);
+        assert.equal(publishedSnapshots().length, 0);
+        assert.deepEqual(files, []);
+      } else {
+        assert.equal(result.ok, true);
+        assert.equal(writes.length, 2);
+        assert.equal(publishedSnapshots().length, 1, 'only the snapshot using current settings may be published');
+        assert.deepEqual(files, [`device-${result.status.deviceId}.json`]);
+        const snapshot = JSON.parse(readFileSync(join(syncDir, files[0]), 'utf8'));
+        if (change === 'enabling privacy') {
+          assert.equal(snapshot.privacyMode, true);
+          assert.match(snapshot.requests[0].conversationId, /^anon-[0-9a-f]{16}$/);
+        } else {
+          assert.deepEqual(snapshot.requests.map(r => r.source), ['app']);
+        }
+        assert.equal(statSafeExists(result.exported.path), true);
+      }
+    } finally {
+      releaseWrite.resolve();
+      await Promise.allSettled([manual, coordinator.flushPendingSync()]);
+      rename.mock.restore();
+      write.mock.restore();
+      syncBuiltinESMExports();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('disabling sync during an SSH collection skips both peer writes and later hosts', { timeout: 5000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-ssh-disabled-'));
+  const dataDir = join(root, 'plugin-data');
+  const syncDir = join(root, 'shared');
+  const settings = createSettingsStore(dataDir);
+  settings.set({ syncEnabled: true, syncDir, syncSshHosts: 'nas, later-host' });
+  const started = Promise.withResolvers();
+  const remoteResult = Promise.withResolvers();
+  const dashboard = t.mock.fn(async host => {
+    if (host === 'nas') started.resolve();
+    return remoteResult.promise;
+  });
+  const coordinator = createUsageSyncCoordinator({
+    dataDir,
+    settingsGetter: () => settings.get(),
+    remoteBridge: { dashboard },
+    env: {},
+    home: root
+  });
+  try {
+    coordinator.mergedDashboard();
+    await started.promise;
+    settings.set({ syncEnabled: false });
+    remoteResult.resolve({ requests: [] });
+    await coordinator.flushPendingSync();
+
+    assert.deepEqual(dashboard.mock.calls.map(call => call.arguments), [['nas', { force: false, includeCli: true }]]);
+    assert.equal(statSafeExists(join(dataDir, 'sync-peers')), false);
+    if (statSafeExists(syncDir)) assert.ok(readdirSync(syncDir).every(file => !file.startsWith('ssh-')));
+  } finally {
+    remoteResult.resolve({ requests: [] });
+    await coordinator.flushPendingSync();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('manual peer refresh bypasses folder cooldown, bounds the wait and leaves SSH in the background', { timeout: 5000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-manual-refresh-'));
+  const syncDir = join(root, 'shared');
+  const releaseFolder = Promise.withResolvers();
+  const releaseSsh = Promise.withResolvers();
+  const remoteDashboard = t.mock.fn(async () => ({ requests: [] }));
+  const coordinator = createUsageSyncCoordinator({
+    dataDir: join(root, 'plugin-data'),
+    settingsGetter: () => ({ syncEnabled: true, syncDir, syncSshHosts: 'nas' }),
+    remoteBridge: { dashboard: remoteDashboard },
+    folderSyncCooldownMs: 60_000,
+    home: root
+  });
+  let readdir;
+  try {
+    await coordinator.syncNow();
+    const deviceId = 'fresh-peer';
+    const requests = [{ id: 'new-request', deviceId, status: 'success', timestampMs: Date.now() - 1000 }];
+    writePeerSnapshot(syncDir, `device-${deviceId}.json`, buildPeerSnapshot({ deviceId, deviceName: deviceId, requests }));
+    assert.equal(coordinator.mergedDashboard().requests.length, 0);
+    assert.equal(remoteDashboard.mock.callCount(), 1);
+
+    const originalReaddir = fsPromises.readdir;
+    readdir = t.mock.method(fsPromises, 'readdir', async (path, ...args) => {
+      if (path === syncDir) await releaseFolder.promise;
+      return originalReaddir(path, ...args);
+    });
+    syncBuiltinESMExports();
+    const timedOut = await coordinator.refreshPeers({ peerReadTimeoutMs: 20 });
+    assert.deepEqual(timedOut.requests, []);
+    const pending = coordinator.refreshPeers();
+    releaseFolder.resolve();
+    assert.deepEqual((await pending).requests.map(r => r.id), ['new-request']);
+    assert.equal(readdir.mock.calls.filter(call => call.arguments[0] === syncDir).length, 1);
+
+    remoteDashboard.mock.mockImplementation(() => releaseSsh.promise);
+    const refreshed = coordinator.mergedDashboard({ force: true });
+    assert.deepEqual(refreshed.requests.map(r => r.id), ['new-request']);
+    assert.equal(refreshed.syncStatus.sshSyncing, true);
+    assert.deepEqual(remoteDashboard.mock.calls.at(-1).arguments, ['nas', { force: true, includeCli: true }]);
+  } finally {
+    releaseFolder.resolve();
+    releaseSsh.resolve({ requests: [] });
+    await coordinator.flushPendingSync();
+    readdir?.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('forced merged dashboard and syncNow reread recent local conversations with pinned stamps', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-active-refresh-'));
+  const appDataDir = join(root, 'app-data');
+  const syncDir = join(root, 'shared');
+  const coordinator = createUsageSyncCoordinator({
+    dataDir: join(root, 'plugin-data'),
+    appDataDirGetter: () => appDataDir,
+    settingsGetter: () => ({ syncEnabled: true, syncDir }),
+    home: root
+  });
+  t.after(async () => {
+    await coordinator.flushPendingSync();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const sec = Math.floor(Date.now() / 1000) - 60;
+  const seed = inTok => {
+    seedConversationDb(appDataDir, 'conversation', { requestId: 'request', model: 'Gemini', inTok, cacheTok: 0, outTok: 50, sec });
+    utimesSync(join(appDataDir, 'conversations', 'conversation.db'), sec, sec);
+  };
+  seed(100);
+  assert.equal(coordinator.mergedDashboard().requests[0].inputTokens, 100);
+  seed(110);
+  assert.equal(coordinator.mergedDashboard({ force: true }).requests[0].inputTokens, 110);
+  seed(120);
+  const result = await coordinator.syncNow({ forceDashboard: true, forceSsh: false });
+  assert.equal(result.ok, true);
+  const snapshot = JSON.parse(readFileSync(result.exported.path, 'utf8'));
+  assert.equal(snapshot.requests[0].inputTokens, 120);
 });
 
 test('discoverKnownSshHosts collects unique valid hosts from ssh_windows.json, app_storage.json, and ~/.ssh/config', () => {
@@ -722,15 +1057,18 @@ test('resolveSyncDir, peer sanitization/caps, future timestamp guard, compaction
   assert.equal(Object.hasOwn(sanitized, 'evilExtraProp'), false);
   assert.equal(Object.hasOwn(sanitized, 'polluted'), false);
   assert.equal(sanitized.isRemotePeer, true);
+  assert.equal(sanitized.source, 'app');
 
   // Bogus kind is omitted; future-dated timestamps beyond max skew are rejected
   const bogusKind = sanitizePeerRequest({
     id: 'req-bogus-kind',
     timestampMs: now - 500,
     model: 'Gemini 4 Neon',
-    kind: 'injected'
+    kind: 'injected',
+    source: 'injected'
   }, { deviceId: 'peer-1', deviceName: 'Peer-1', cutoff: 0, maxTimestampMs: now + SYNC_MAX_FUTURE_SKEW_MS });
   assert.equal(Object.hasOwn(bogusKind, 'kind'), false);
+  assert.equal(bogusKind.source, 'app');
 
   const farFuture = sanitizePeerRequest({
     id: 'req-future',
@@ -741,11 +1079,12 @@ test('resolveSyncDir, peer sanitization/caps, future timestamp guard, compaction
   assert.equal(farFuture, null, 'Future-dated peer request must be rejected');
 
   const preparedFuture = preparePeerRequests([
-    { id: 'ok-1', timestampMs: now - 1000, model: 'Gemini 4 Flash', kind: 'checkpoint', role: 'checkpoint', inputTokens: 10 },
+    { id: 'ok-1', timestampMs: now - 1000, model: 'Gemini 4 Flash', kind: 'checkpoint', role: 'checkpoint', inputTokens: 10, source: 'injected' },
     { id: 'future-1', timestampMs: now + SYNC_MAX_FUTURE_SKEW_MS + 1000, model: 'Gemini 4 Flash', inputTokens: 10 }
   ], { deviceId: 'peer-1', deviceName: 'Peer-1', now });
   assert.equal(preparedFuture.length, 1);
   assert.equal(preparedFuture[0].id, 'ok-1');
+  assert.equal(preparedFuture[0].source, 'app');
   assert.equal(preparedFuture[0].kind, 'checkpoint');
 
   const root = mkdtempSync(join(tmpdir(), 'agy-sync-hard-'));
@@ -789,6 +1128,363 @@ test('resolveSyncDir, peer sanitization/caps, future timestamp guard, compaction
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('multi-account SSH sync attributes verified remoteAccount requests while keeping pre-token history unattributed and isolating remote account switches', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-ssh-multi-'));
+  try {
+    const dataDir = join(root, 'plugin-data');
+    const appDataDir = join(root, 'app-data');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(appDataDir, { recursive: true });
+
+    const now = Date.now();
+    const tokenMtimeMs = now - 2 * 86_400_000;
+    const preTokenMs = tokenMtimeMs - 86_400_000;
+    const postTokenMs = now - 60_000;
+
+    const settings = createSettingsStore(dataDir);
+    settings.set({
+      multiAccount: true,
+      syncEnabled: true,
+      syncSshHosts: 'myserver',
+      syncDeviceName: 'Local-Desktop'
+    });
+    const quota = createQuotaTracker(dataDir);
+    quota.recordAccount('acct-a@example.com', now - 10 * 86_400_000, { knownAccountCount: 2 });
+    quota.recordAccount('acct-b@example.com', now - 5 * 86_400_000, { knownAccountCount: 2 });
+
+    let remoteAccount = {
+      email: 'acct-a@example.com',
+      tokenMtimeMs,
+      refreshHash: 'aaaaaaaaaaaa',
+      source: 'standalone-oauth-file'
+    };
+    let remoteTimeline = [{ email: 'acct-a@example.com', sinceMs: tokenMtimeMs, refreshHash: 'aaaaaaaaaaaa' }];
+    let remoteRequests = [
+      {
+        id: 'ssh-pre-token',
+        conversationId: 'conv-old',
+        timestampMs: preTokenMs,
+        model: 'Gemini 4 Hydrogen (Low)',
+        inputTokens: 1000,
+        cacheReadTokens: 0,
+        outputTokens: 50,
+        status: 'success'
+      },
+      {
+        id: 'ssh-post-token',
+        conversationId: 'conv-new',
+        timestampMs: postTokenMs,
+        model: 'Gemini 4 Hydrogen (Low)',
+        inputTokens: 13800,
+        cacheReadTokens: 0,
+        outputTokens: 42,
+        status: 'success'
+      }
+    ];
+
+    const remoteBridge = {
+      async dashboard(host) {
+        assert.equal(host, 'myserver');
+        return {
+          requests: remoteRequests,
+          remoteAccount,
+          remoteAccountTimeline: remoteTimeline
+        };
+      }
+    };
+
+    const coordinator = createUsageSyncCoordinator({
+      dataDir,
+      appDataDirGetter: () => appDataDir,
+      settingsGetter: () => settings.get(),
+      quotaTracker: quota,
+      remoteBridge,
+      env: {},
+      home: root
+    });
+
+    // Even though local is in multi-account mode (activeEmail = acct-b, knownAccountCount = 2),
+    // verified remoteAccount (acct-a) attributes post-token requests accurately and keeps pre-token unattributed.
+    const res1 = await coordinator.syncNow({
+      activeEmail: 'acct-b@example.com',
+      forceSsh: true,
+      forceDashboard: true,
+      multiAccount: true,
+      knownAccountCount: 2
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.sshCollected[0]?.accountEmail, 'acct-a@example.com');
+
+    const merged1 = coordinator.mergedDashboard({
+      maxAgeMs: 5000,
+      activeEmail: 'acct-b@example.com',
+      multiAccount: true,
+      knownAccountCount: 2
+    });
+    assert.equal(merged1.requests.find(r => r.id === 'ssh-pre-token')?.accountEmail, '');
+    assert.equal(merged1.requests.find(r => r.id === 'ssh-post-token')?.accountEmail, 'acct-a@example.com');
+
+    await coordinator.syncNow({ activeEmail: 'acct-b@example.com', forceSsh: true, knownAccountCount: 1 });
+    const singleAccount = coordinator.mergedDashboard({ activeEmail: 'acct-b@example.com', knownAccountCount: 1 });
+    assert.equal(singleAccount.requests.find(r => r.id === 'ssh-pre-token')?.accountEmail, '');
+    assert.equal(singleAccount.requests.find(r => r.id === 'ssh-post-token')?.accountEmail, 'acct-a@example.com');
+    const preToken = singleAccount.requests.find(r => r.id === 'ssh-pre-token');
+    assert.equal(preToken.isSshPeer, true);
+    const groups = [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.8, resetTimeMs: now + 60_000 }] }];
+    const rates = [{ model: 'gemini-4-hydrogen', input: 1, output: 2, cache: 0 }];
+    // Both a single-account timeline and an isolated multi-account timeline must exclude this row.
+    for (const tracker of [createQuotaTracker(join(root, 'single')), quota]) {
+      const result = tracker.observe(groups, [preToken], rates, now, 'acct-b@example.com');
+      assert.equal(result.estimates[0].observedRequests, 0);
+      const verified = tracker.observe(groups, [{ ...preToken, accountEmail: 'acct-b@example.com' }], rates, now, 'acct-b@example.com');
+      assert.equal(verified.estimates[0].observedRequests, 1);
+    }
+
+    // resolveAccountEmail option isolates remote requests accurately even on a fresh tracker
+    const sshTracker = createQuotaTracker(join(root, 'ssh-quota-isolated'));
+    const resolvedObs = sshTracker.observe(
+      groups,
+      [
+        { id: 'r-match', model: 'Gemini 4 Hydrogen (Low)', timestampMs: now - 5000, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100 },
+        { id: 'r-other', model: 'Gemini 4 Hydrogen (Low)', timestampMs: now - 4000, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100 },
+        { id: 'r-unattr', model: 'Gemini 4 Hydrogen (Low)', timestampMs: now - 3000, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100 }
+      ],
+      rates,
+      now,
+      'acct-a@example.com',
+      {
+        resolveAccountEmail: req => (req.id === 'r-match' ? 'acct-a@example.com' : req.id === 'r-other' ? 'acct-b@example.com' : '')
+      }
+    );
+    assert.equal(resolvedObs.estimates[0].observedRequests, 1);
+
+    // Now the remote host switches to acct-b and sends a new request
+    const switchMs = now - 5_000;
+    remoteAccount = {
+      email: 'acct-b@example.com',
+      tokenMtimeMs: switchMs,
+      refreshHash: 'bbbbbbbbbbbb',
+      source: 'standalone-oauth-file'
+    };
+    remoteTimeline = [
+      { email: 'acct-a@example.com', sinceMs: tokenMtimeMs, refreshHash: 'aaaaaaaaaaaa' },
+      { email: 'acct-b@example.com', sinceMs: switchMs, refreshHash: 'bbbbbbbbbbbb' }
+    ];
+    remoteRequests = [
+      ...remoteRequests,
+      {
+        id: 'ssh-after-switch',
+        conversationId: 'conv-switch',
+        timestampMs: switchMs + 2000,
+        model: 'Gemini 4 Hydrogen (Low)',
+        inputTokens: 2000,
+        cacheReadTokens: 0,
+        outputTokens: 60,
+        status: 'success'
+      }
+    ];
+
+    await coordinator.syncNow({
+      activeEmail: 'acct-b@example.com',
+      forceSsh: true,
+      forceDashboard: true,
+      multiAccount: true,
+      knownAccountCount: 2
+    });
+    const merged2 = coordinator.mergedDashboard({
+      maxAgeMs: 5000,
+      activeEmail: 'acct-b@example.com',
+      multiAccount: true,
+      knownAccountCount: 2
+    });
+    assert.equal(merged2.requests.find(r => r.id === 'ssh-pre-token')?.accountEmail, '');
+    assert.equal(merged2.requests.find(r => r.id === 'ssh-post-token')?.accountEmail, 'acct-a@example.com');
+    assert.equal(merged2.requests.find(r => r.id === 'ssh-after-switch')?.accountEmail, 'acct-b@example.com');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('usage sync preserves and clamps projectName/projectPath and strictly clears both in privacyMode', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sync-proj-meta-'));
+  try {
+    const now = Date.now();
+    const longName = `  ${'p'.repeat(160)}\u0007\n  `;
+    const longPath = `  /work/team/${'x'.repeat(300)}\u0000\t  `;
+    const sample = [
+      {
+        id: 'req-proj-1',
+        conversationId: 'conv-proj-1',
+        projectName: 'demo-repo',
+        projectPath: '/work/org/demo-repo',
+        timestampMs: now - 2000,
+        model: 'Gemini 4 Neon (High)',
+        inputTokens: 500,
+        cacheReadTokens: 100,
+        outputTokens: 50,
+        status: 'success'
+      },
+      {
+        id: 'req-proj-2',
+        conversationId: 'conv-proj-2',
+        projectName: longName,
+        projectPath: longPath,
+        timestampMs: now - 1000,
+        model: 'Gemini 4 Neon (High)',
+        inputTokens: 200,
+        cacheReadTokens: 0,
+        outputTokens: 20,
+        status: 'success'
+      }
+    ];
+
+    // 1. Standard mode preserves and clamps projectName (<= 128) and projectPath (<= 260) without control chars
+    const preparedNormal = preparePeerRequests(sample, {
+      deviceId: 'dev-proj-norm',
+      deviceName: 'Dev-Box',
+      privacyMode: false,
+      now
+    });
+    const r1 = preparedNormal.find(r => r.id === 'req-proj-1');
+    const r2 = preparedNormal.find(r => r.id === 'req-proj-2');
+    assert.equal(r1.projectName, 'demo-repo');
+    assert.equal(r1.projectPath, '/work/org/demo-repo');
+    assert.equal(r2.projectName.length <= 128, true);
+    assert.equal(r2.projectPath.length <= 260, true);
+    assert.equal(/[\u0000-\u001f\u007f]/.test(r2.projectName), false);
+    assert.equal(/[\u0000-\u001f\u007f]/.test(r2.projectPath), false);
+
+    // Round-trip through snapshot write/read preserves projectName & projectPath
+    const normalSnap = buildPeerSnapshot({
+      deviceId: 'dev-proj-norm',
+      deviceName: 'Dev-Box',
+      privacyMode: false,
+      requests: preparedNormal,
+      now
+    });
+    writePeerSnapshot(dir, 'device-dev-proj-norm.json', normalSnap);
+    const readNormal = readPeerSnapshots([dir], { now });
+    const rr1 = readNormal.requests.find(r => r.id === 'req-proj-1');
+    assert.equal(rr1.projectName, 'demo-repo');
+    assert.equal(rr1.projectPath, '/work/org/demo-repo');
+
+    // sanitizePeerRequest also clamps to 128 / 260 and strips control chars
+    const sanitized = sanitizePeerRequest(sample[1], { deviceId: 'dev-san-1', deviceName: 'San', now });
+    assert.equal(sanitized.projectName.length <= 128, true);
+    assert.equal(sanitized.projectPath.length <= 260, true);
+    assert.equal(/[\u0000-\u001f\u007f]/.test(sanitized.projectName + sanitized.projectPath), false);
+
+    // 2. Privacy mode strictly clears BOTH projectName and projectPath to '' and leaks zero local paths
+    const preparedPrivate = preparePeerRequests(sample, {
+      deviceId: 'dev-proj-priv',
+      deviceName: 'Work-Box',
+      privacyMode: true,
+      now
+    });
+    for (const item of preparedPrivate) {
+      assert.equal(item.projectName, '');
+      assert.equal(item.projectPath, '');
+    }
+    const privSnap = buildPeerSnapshot({
+      deviceId: 'dev-proj-priv',
+      deviceName: 'Work-Box',
+      privacyMode: true,
+      requests: preparedPrivate,
+      now
+    });
+    const privJson = JSON.stringify(privSnap);
+    assert.equal(privJson.includes('demo-repo'), false);
+    assert.equal(privJson.includes('/work/org'), false);
+    assert.equal(privJson.includes('/work/team'), false);
+
+    // Defense-in-depth: even if a peer snapshot file marked privacyMode: true contained project fields, sanitize/read clears them
+    const leakySnap = buildPeerSnapshot({
+      deviceId: 'dev-proj-leaky',
+      deviceName: 'Leaky-Peer',
+      privacyMode: true,
+      requests: [{ ...preparedPrivate[0], projectName: 'secret-proj', projectPath: '/private/corp/secret-proj' }],
+      now
+    });
+    writePeerSnapshot(dir, 'device-dev-proj-leaky.json', leakySnap);
+    const readAll = readPeerSnapshots([dir], { now });
+    const leakyRead = readAll.requests.find(r => r.deviceId === 'dev-proj-leaky');
+    assert.equal(leakyRead.projectName, '');
+    assert.equal(leakyRead.projectPath, '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sync peer readers cap cached files and drop snapshots outside the active scan', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-peer-cache-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const other = join(root, 'other');
+  mkdirSync(other);
+  const maxEntries = 2 * SYNC_MAX_PEER_FILES;
+  for (let i = 0; i <= maxEntries; i++) {
+    const deviceId = `peer-${String(i).padStart(3, '0')}`;
+    writeFileSync(join(root, `device-${deviceId}.json`), JSON.stringify(buildPeerSnapshot({ deviceId, deviceName: deviceId })));
+  }
+  const options = { maxFilesPerDir: maxEntries + 1 };
+  const syncCache = new Map();
+  const asyncCache = new Map();
+  const first = readPeerSnapshots([root], { ...options, fileCache: syncCache });
+  assert.equal(first.peers.length, maxEntries + 1);
+  assert.deepEqual(await readPeerSnapshotsAsync([root], { ...options, fileCache: asyncCache }), first);
+  for (const cache of [syncCache, asyncCache]) assert.equal(cache.size, maxEntries);
+
+  const removed = syncCache.keys().next().value;
+  rmSync(removed);
+  await readPeerSnapshotsAsync([root], { ...options, fileCache: asyncCache });
+  assert.equal(asyncCache.has(removed), false);
+  readPeerSnapshots([other], { ...options, fileCache: syncCache });
+  await readPeerSnapshotsAsync([other], { ...options, fileCache: asyncCache });
+  assert.equal(syncCache.size, 0);
+  assert.equal(asyncCache.size, 0);
+});
+
+test('a sync config change drops cached peers immediately and removes only unconfigured local SSH snapshots', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-peer-config-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'plugin-data');
+  const localPeers = join(dataDir, 'sync-peers');
+  const oldDir = join(root, 'old-share');
+  const newDir = join(root, 'new-share');
+  let settings = { syncEnabled: true, syncDir: oldDir, syncSshHosts: 'keep-host remove-host' };
+  let canResolveSshConfig = true;
+  const coordinator = createUsageSyncCoordinator({
+    dataDir, settingsGetter: () => settings, home: root,
+    remoteBridge: {
+      resolveConnection: host => {
+        if (!canResolveSshConfig) throw new Error('SSH configuration temporarily unavailable');
+        return { host, configFile: host === 'keep-host' ? join(root, 'ssh-config') : '' };
+      },
+      dashboard: async () => ({})
+    }
+  });
+  for (const [dir, deviceId] of [[oldDir, 'old-device'], [newDir, 'new-device'], [localPeers, 'local-peer']]) {
+    writePeerSnapshot(dir, `device-${deviceId}.json`, buildPeerSnapshot({ deviceId, deviceName: deviceId }));
+  }
+  const initial = await coordinator.syncNow();
+  assert.equal(initial.ok, true);
+  const [kept, removed] = initial.sshCollected;
+  const keepFile = join(localPeers, kept.deviceId + '.json');
+  const removeFile = join(localPeers, removed.deviceId + '.json');
+  assert.equal(statSafeExists(keepFile), true);
+  assert.equal(statSafeExists(removeFile), true);
+  assert.ok(initial.status.peers.some(peer => peer.deviceId === 'old-device'));
+
+  settings = { ...settings, syncDir: newDir, syncSshHosts: 'keep-host' };
+  canResolveSshConfig = false;
+  assert.deepEqual(coordinator.mergedDashboard().syncStatus.peers, []);
+  await coordinator.flushPendingSync();
+  const refreshed = await coordinator.status();
+  assert.deepEqual(refreshed.peers.map(peer => peer.deviceId).sort(), [kept.deviceId, 'local-peer', 'new-device'].sort());
+  assert.equal(statSafeExists(keepFile), true);
+  assert.equal(statSafeExists(removeFile), false);
+  assert.equal(statSafeExists(join(oldDir, removed.deviceId + '.json')), true);
 });
 
 function statSafeExists(target) {

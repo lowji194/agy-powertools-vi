@@ -1,6 +1,75 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { annotateCacheAnomalies, dateRange, isBufferedTailFlush, modelIdentity, resolveRequestSpeed, resolveWeeklyQuotaWindow, robustPeakTps, summarizeRequests, subscriptionIdentity, distributionModels, timestampToMs } from '../lib/dashboard.mjs';
+import { annotateCacheAnomalies, dateRange, distributionModels, distributionProjects, isBufferedTailFlush, modelIdentity, projectIdentity, resolveRequestSpeed, resolveWeeklyQuotaWindow, robustPeakTps, summarizeDevices, summarizeProjects, summarizeRequests, subscriptionIdentity, timestampToMs } from '../lib/dashboard.mjs';
+
+test('weekly quota bounds stale resets and includes expired pool starts in mixed ranges', () => {
+  const day = 86_400_000;
+  const now = 30 * day;
+  const bucket = (name, resetTimeMs) => ({ buckets: [{ bucketId: `${name}-weekly`, resetTimeMs, remainingFraction: resetTimeMs == null ? 1 : 0.5 }] });
+  const rangeFor = (...groups) => resolveWeeklyQuotaWindow({ now, account: { groups }, fetchedAtMs: now - 1000 });
+  const gemini = timestampMs => ({ model: 'Gemini 4 Neon', timestampMs, status: 'success' });
+  const claude = timestampMs => ({ model: 'Claude Sonnet', timestampMs, status: 'success' });
+
+  const recent = rangeFor(bucket('gemini', now - 5 * day), bucket('claude', now - 2 * day));
+  assert.equal(recent.status, 'expired');
+  assert.equal(recent.start, now - 5 * day);
+  assert.equal(recent.end, now);
+  assert.equal(recent.match(gemini(recent.start - 1)), false);
+  assert.equal(recent.match(gemini(recent.start)), true);
+  assert.equal(recent.match(claude(recent.start)), false);
+  assert.equal(rangeFor(bucket('gemini', now)).status, 'expired');
+
+  const stale = rangeFor(bucket('gemini', now - 7 * day), bucket('claude', now - 20 * day));
+  assert.equal(stale.status, 'fallback');
+  assert.equal(stale.start, now - 7 * day);
+  assert.equal(stale.match(claude(stale.start - 1)), false);
+  assert.equal(stale.match(claude(stale.start)), true);
+
+  const unstarted = rangeFor(bucket('gemini', now - 5 * day), bucket('claude', null));
+  assert.equal(unstarted.status, 'expired');
+  assert.equal(unstarted.start, now - 5 * day);
+  assert.equal(unstarted.match(claude(now - day)), false);
+  assert.equal(unstarted.match(claude(now - 500)), true);
+
+  const mixed = rangeFor(bucket('gemini', now + 5 * day), bucket('claude', now - 5 * day));
+  assert.equal(mixed.status, 'active');
+  assert.equal(mixed.start, now - 5 * day);
+  assert.equal(mixed.resetTimeMs, now + 5 * day);
+  const summary = summarizeRequests([claude(now - 4 * day), claude(now - 3 * day), gemini(now - day)], mixed);
+  assert.equal(summary.requests.length, 3);
+  assert.equal(summary.points[0].requests, 0);
+  assert.equal(summary.models.find(m => m.id === 'claude-sonnet').healthBuckets[6].good, 1);
+
+  const mixedStale = rangeFor(bucket('gemini', now + 5 * day), bucket('claude', now - 20 * day));
+  assert.equal(mixedStale.start, now - 7 * day);
+  assert.equal(mixedStale.match(claude(mixedStale.start - 1)), false);
+  assert.equal(mixedStale.match(claude(mixedStale.start)), true);
+});
+
+test('request counts separate recorded and retry errors, and average speeds prefer stream timing', () => {
+  const request = (timestampMs, fields) => ({ timestampMs, model: 'Gemini', deviceId: 'local', status: 'success', ...fields });
+  const stream = { outputTokens: 100, tpsMode: 'stream', tpsDurationMs: 1000 };
+  const whole = { outputTokens: 10, tpsMode: 'whole', tpsDurationMs: 5000 };
+  const rows = [
+    request(1, { ...stream, retryErrors: ['429', '503'], retries: 4 }),
+    request(2, { ...stream, tpsDurationMs: 3000 }),
+    request(3, whole),
+    request(4, { status: 'recorded', retries: 1 }),
+    request(5, { status: 'error', error: 'final', retryErrors: ['429', 'final', ' '] }),
+    request(10, { ...whole, model: 'Claude', deviceId: 'peer' }),
+    request(20, { status: 'recorded' })
+  ];
+  const result = summarizeRequests(rows, { start: 0, end: 320 });
+  assert.equal(result.requests.length, 7);
+  assert.deepEqual([result.success, result.errors, result.recorded, result.retryErrorCount], [4, 1, 2, 4]);
+  const gemini = result.models.find(m => m.id === 'gemini');
+  assert.deepEqual([gemini.success, gemini.errors, gemini.recorded, gemini.retryErrorCount], [3, 1, 2, 4]);
+  assert.deepEqual(gemini.healthBuckets[0], { good: 3, errors: 1, recorded: 1, retryErrorCount: 4 });
+  assert.deepEqual(gemini.healthBuckets[2], { good: 0, errors: 0, recorded: 1, retryErrorCount: 0 });
+  assert.equal(gemini.avgTps, 50);
+  assert.equal(result.models.find(m => m.id === 'claude').avgTps, 2);
+  assert.deepEqual(summarizeDevices(rows).map(d => [d.id, d.avgTps]), [['local', 50], ['peer', 2]]);
+});
 test('calendar ranges use local midnight and a Monday week boundary',()=>{
  const now=+new Date(2026,10,13,12,30),midnight=+new Date(2026,10,13);
  assert.deepEqual(dateRange('today',now),{start:midnight,end:now});
@@ -41,6 +110,23 @@ test('model effort variants aggregate with catalog entries and preserve unpriced
  assert.equal(summarizeRequests([{model:'x',timestampMs:1,inputTokens:1}],{start:0,end:2}).cost,null);
 });
 
+test('summarizeRequests filters by usage source within the existing date range', () => {
+  const requests = [
+    { id: 'desktop', timestampMs: 1, inputTokens: 10, source: 'app' },
+    { id: 'cli', timestampMs: 2, inputTokens: 20, source: 'cli' },
+    { id: 'legacy', timestampMs: 3, inputTokens: 30 },
+    { id: 'excluded', timestampMs: 4, inputTokens: 40, source: 'cli' }
+  ];
+  const range = { start: 0, end: 4, match: r => r.timestampMs < 4 };
+  const all = summarizeRequests(requests, range, [], { source: 'all' });
+  const app = summarizeRequests(requests, range, [], { source: 'app' });
+  const cli = summarizeRequests(requests, range, [], { source: 'cli' });
+  assert.deepEqual(all.requests.map(r => r.id), ['desktop', 'cli', 'legacy']);
+  assert.deepEqual(app.requests.map(r => r.id), ['desktop', 'legacy']);
+  assert.deepEqual(cli.requests.map(r => r.id), ['cli']);
+  assert.deepEqual([all.tokens, app.tokens, cli.tokens], [60, 40, 20]);
+});
+
 test('membership style uses explicit native tier identity and never guesses Ultra multipliers',()=>{
  assert.deepEqual(subscriptionIdentity({name:'Google AI Ultra',id:'g1-ultra-tier'}),{family:'ultra',multiplier:null,style:'ultra',label:'Google AI Ultra',id:'g1-ultra-tier'});
  assert.equal(subscriptionIdentity({name:'Google AI Pro'}).family,'pro');
@@ -48,6 +134,30 @@ test('membership style uses explicit native tier identity and never guesses Ultr
  assert.equal(subscriptionIdentity({id:'g1-ultra-20x-tier'}).label,'Google AI Ultra 20x');
  assert.equal(subscriptionIdentity({name:'Google AI Ultra',description:'20 TB storage'}).multiplier,null);
  assert.equal(subscriptionIdentity({name:'Google AI Ultra (20x)'}).multiplier,20);assert.equal(subscriptionIdentity({}).family,'unknown');
+ assert.deepEqual(
+  subscriptionIdentity({name:'Google AI Ultra',id:'g1-ultra-tier',upgradeSubscriptionText:'You are subscribed to the best Google AI plan.'}),
+  {family:'ultra',multiplier:20,style:'ultra20',label:'Google AI Ultra 20x',id:'g1-ultra-tier'}
+ );
+ assert.deepEqual(
+  subscriptionIdentity({name:'Google AI Ultra',id:'g1-ultra-tier',upgradeSubscriptionText:'You are subscribed to the best Google AI plan.',upgradeSubscriptionUri:'https://one.google.com/plans'}),
+  {family:'ultra',multiplier:20,style:'ultra20',label:'Google AI Ultra 20x',id:'g1-ultra-tier'}
+ );
+ assert.deepEqual(
+  subscriptionIdentity({name:'Google AI Ultra',id:'g1-ultra-tier',upgradeSubscriptionText:'You have the highest rate limits.'}),
+  {family:'ultra',multiplier:null,style:'ultra',label:'Google AI Ultra',id:'g1-ultra-tier'}
+ );
+ assert.deepEqual(
+  subscriptionIdentity({name:'Google AI Ultra',id:'g1-ultra-tier',upgradeSubscriptionText:'You can upgrade to a higher Google AI Ultra plan to receive the highest rate limits.',upgradeSubscriptionUri:'https://one.google.com/explore-plan/gemini-advanced'}),
+  {family:'ultra',multiplier:5,style:'ultra5',label:'Google AI Ultra 5x',id:'g1-ultra-tier'}
+ );
+ assert.deepEqual(
+  subscriptionIdentity({name:'Google AI Ultra',id:'g1-ultra-tier',upgradeSubscriptionText:'Upgrade now for the highest rate limits.'}),
+  {family:'ultra',multiplier:5,style:'ultra5',label:'Google AI Ultra 5x',id:'g1-ultra-tier'}
+ );
+ assert.deepEqual(
+  subscriptionIdentity({name:'Google AI Ultra',id:'g1-ultra-lite-tier'}),
+  {family:'ultra',multiplier:5,style:'ultra5',label:'Google AI Ultra 5x',id:'g1-ultra-lite-tier'}
+ );
 });
 
 test('empty custom dates do not start at the Unix epoch and reversed dates are inclusive',()=>{
@@ -292,6 +402,35 @@ test('weeklyQuota resolves exact native reset windows, per-pool cycle boundaries
   assert.equal(placeholderUnstarted.resetTimeMs, null);
 });
 
+test('weekly quota can apply the active account window to requests from every account', () => {
+  const day = 86_400_000;
+  const now = 10 * day;
+  const alice = 'alice@example.com';
+  const bob = 'bob@example.com';
+  const groups = resetTimeMs => [{ buckets: [{ bucketId: 'gemini-weekly', remainingFraction: 0.5, resetTimeMs }] }];
+  const options = {
+    account: { groups: groups(15 * day) },
+    activeEmail: alice,
+    email: alice,
+    accounts: { accounts: [{ email: bob, groups: groups(12 * day) }] }
+  };
+  const requests = [
+    { id: 'alice-current', model: 'Gemini Carbon', accountEmail: alice, timestampMs: 8 * day },
+    { id: 'bob-current', model: 'Gemini Carbon', accountEmail: bob, timestampMs: 9 * day },
+    { id: 'bob-earlier', model: 'Gemini Carbon', accountEmail: bob, timestampMs: 7 * day }
+  ];
+  const all = dateRange('weeklyQuota', now, { ...options, filterByEmail: false });
+  assert.equal(all.start, 8 * day);
+  assert.equal(all.resetTimeMs, 15 * day);
+  assert.deepEqual(summarizeRequests(requests, all).requests.map(r => r.id), ['alice-current', 'bob-current']);
+
+  const onlyAlice = resolveWeeklyQuotaWindow({ ...options, now });
+  assert.deepEqual(summarizeRequests(requests, onlyAlice).requests.map(r => r.id), ['alice-current']);
+  const onlyBob = resolveWeeklyQuotaWindow({ ...options, now, email: bob });
+  assert.equal(onlyBob.start, 5 * day);
+  assert.deepEqual(summarizeRequests(requests, onlyBob).requests.map(r => r.id), ['bob-current', 'bob-earlier']);
+});
+
 test('weekly quota totals use separate Gemini, third-party and Argon billing boundaries', () => {
   const day = 86400000, now = 10 * day;
   const quotaSamples = ['gemini-weekly', '3p-weekly', 'argon-weekly'].map((bucketId, i) => ({ bucketId, resetTimeMs: now + (3 + i) * day }));
@@ -415,8 +554,219 @@ test('robustPeakTps filters short-stream inflation and isolated buffered spikes 
   ], { start: 0, end: 10000 });
   const neon = summary.models.find(m => m.id === 'gemini-4-neon');
   assert.equal(neon.peakTps, 165);
-  // Stale buffered-tail row contributes its full 18492ms duration rather than 865ms to avgTps
-  const expectedOut = neonRows.reduce((s, r) => s + r.outputTokens, 0) + 1707;
-  const expectedDur = neonRows.reduce((s, r) => s + r.tpsDurationMs, 0) + 18492;
+  // The stale buffered tail counts as whole-request timing and is excluded when genuine streams exist.
+  const expectedOut = neonRows.reduce((s, r) => s + r.outputTokens, 0);
+  const expectedDur = neonRows.reduce((s, r) => s + r.tpsDurationMs, 0);
   assert.ok(Math.abs(neon.avgTps - expectedOut * 1000 / expectedDur) < 1e-9);
+  const fallback = summarizeRequests([staleTail], { start: 0, end: 10000 });
+  assert.equal(fallback.models[0].avgTps, 1707 * 1000 / 18492);
+});
+
+test('projectIdentity normalizes POSIX, Windows, name-only, and unassigned project metadata', () => {
+  assert.deepEqual(projectIdentity({ projectPath: 'C:\\Work\\Dev\\Repo\\' }), {
+    id: 'c:/work/dev/repo',
+    name: 'Repo',
+    path: 'C:/Work/Dev/Repo',
+    unassigned: false
+  });
+  assert.deepEqual(projectIdentity({ projectPath: 'c:/work/dev/repo', projectName: 'Repo' }), {
+    id: 'c:/work/dev/repo',
+    name: 'Repo',
+    path: 'c:/work/dev/repo',
+    unassigned: false
+  });
+  assert.deepEqual(projectIdentity({ projectPath: 'C:\\' }), {
+    id: 'c:',
+    name: 'C:',
+    path: 'C:',
+    unassigned: false
+  });
+  assert.deepEqual(projectIdentity({ projectPath: '/work/team-a/app/', projectName: 'app' }), {
+    id: '/work/team-a/app',
+    name: 'app',
+    path: '/work/team-a/app',
+    unassigned: false
+  });
+  assert.deepEqual(projectIdentity({ projectPath: '/', projectName: '' }), {
+    id: '/',
+    name: '/',
+    path: '/',
+    unassigned: false
+  });
+  assert.deepEqual(projectIdentity({ projectPath: '', projectName: 'standalone' }), {
+    id: 'standalone',
+    name: 'standalone',
+    path: '',
+    unassigned: false
+  });
+  assert.deepEqual(projectIdentity({ projectPath: '', projectName: '' }), {
+    id: '__unassigned__',
+    name: '',
+    path: '',
+    unassigned: true
+  });
+  assert.deepEqual(projectIdentity(null), {
+    id: '__unassigned__',
+    name: '',
+    path: '',
+    unassigned: true
+  });
+});
+
+test('summarizeProjects aggregates usage by project, sorts descending, disambiguates duplicate names, merges Windows case variants, and groups unassigned requests', () => {
+  const day1 = Date.UTC(2026, 10, 15, 10, 0, 0);
+  const day2 = Date.UTC(2026, 10, 16, 10, 0, 0);
+  const projects = summarizeProjects([
+    { conversationId: 'c1', projectName: 'app', projectPath: '/work/team-a/app', timestampMs: day1, inputTokens: 100, cacheReadTokens: 300, outputTokens: 50, costUsd: 0.2 },
+    { conversationId: 'c2', projectName: 'app', projectPath: '/work/team-a/app', timestampMs: day2, inputTokens: 100, cacheReadTokens: 0, outputTokens: 50, costUsd: 0.1 },
+    { conversationId: 'c3', projectName: 'app', projectPath: '/work/team-b/app', timestampMs: day1 + 2000, inputTokens: 1000, cacheReadTokens: 500, outputTokens: 200, costUsd: 0.8 },
+    { conversationId: 'c4', projectName: 'powertools', projectPath: '/work/powertools/', timestampMs: day1 + 3000, inputTokens: 5000, cacheReadTokens: 5000, outputTokens: 1000, costUsd: null },
+    { conversationId: 'c5', projectName: 'win-repo', projectPath: 'C:\\Work\\Win-Repo\\', timestampMs: day1 + 4000, inputTokens: 200, cacheReadTokens: 0, outputTokens: 100, costUsd: 0 },
+    { conversationId: 'c6', projectName: 'win-repo', projectPath: 'c:/work/win-repo', timestampMs: day1 + 5000, inputTokens: 300, cacheReadTokens: 0, outputTokens: 100, costUsd: 0 },
+    { conversationId: 'c7', projectName: '', projectPath: '', timestampMs: day1 + 6000, inputTokens: 50, cacheReadTokens: 0, outputTokens: 10 }
+  ]);
+  assert.equal(projects.length, 5);
+  assert.equal(projects[0].name, 'powertools');
+  assert.equal(projects[0].displayName, 'powertools');
+  assert.equal(projects[0].tokens, 11000);
+  assert.equal(projects[0].cost, null);
+  assert.equal(projects[0].priced, 0);
+  assert.equal(projects[0].cacheHitPercent, 50);
+
+  assert.equal(projects[1].displayName, 'team-b/app');
+  assert.equal(projects[1].tokens, 1700);
+  assert.equal(projects[1].cost, 0.8);
+
+  assert.equal(projects[2].id, 'c:/work/win-repo');
+  assert.equal(projects[2].requests, 2);
+  assert.equal(projects[2].conversations, 2);
+  assert.equal(projects[2].tokens, 700);
+  assert.equal(projects[2].cost, 0);
+  assert.equal(projects[2].priced, 2);
+
+  assert.equal(projects[3].displayName, 'team-a/app');
+  assert.equal(projects[3].conversations, 2);
+  assert.equal(projects[3].activeDays, 2);
+  assert.equal(projects[3].requests, 2);
+  assert.equal(projects[3].cacheHitPercent, 60);
+  assert.ok(Math.abs(projects[3].cost - 0.3) < 1e-9);
+  assert.equal(projects[3].lastActiveMs, day2);
+
+  assert.equal(projects[4].unassigned, true);
+  assert.equal(projects[4].id, '__unassigned__');
+  assert.deepEqual(summarizeProjects([]), []);
+});
+
+test('distributionProjects slices top-N by metric, collapses overflow under __other__, and preserves compatibility with summarizeRequests filters', () => {
+  assert.deepEqual(distributionProjects([]), []);
+  const base = Date.UTC(2026, 10, 15, 12, 0, 0);
+  const requests = [
+    { conversationId: 'c1', projectName: 'p1', projectPath: '/w/p1', model: 'Gemini', timestampMs: base + 1000, inputTokens: 600, outputTokens: 100, costUsd: 0.1 },
+    { conversationId: 'c2', projectName: 'p2', projectPath: '/w/p2', model: 'Gemini', timestampMs: base + 2000, inputTokens: 500, outputTokens: 100, costUsd: 0.9 },
+    { conversationId: 'c3', projectName: 'p3', projectPath: '/w/p3', model: 'Gemini', timestampMs: base + 3000, inputTokens: 400, outputTokens: 100, costUsd: 0.2 },
+    { conversationId: 'c4', projectName: 'p3', projectPath: '/w/p3', model: 'Gemini', timestampMs: base + 3500, inputTokens: 10, outputTokens: 10, costUsd: 0.05 },
+    { conversationId: 'c5', projectName: 'p3', projectPath: '/w/p3', model: 'Gemini', timestampMs: base + 3800, inputTokens: 10, outputTokens: 10, costUsd: 0.05 },
+    { conversationId: 'c6', projectName: 'p4', projectPath: '/w/p4', model: 'Gemini', timestampMs: base + 4000, inputTokens: 300, outputTokens: 100, costUsd: 0.3 },
+    { conversationId: 'c7', projectName: 'p5', projectPath: '/w/p5', model: 'Gemini', timestampMs: base + 5000, inputTokens: 200, outputTokens: 100, costUsd: 0.4 },
+    { conversationId: 'c8', projectName: 'p6', projectPath: '/w/p6', model: 'Gemini', timestampMs: base + 6000, inputTokens: 100, outputTokens: 50, costUsd: null },
+    { conversationId: 'c9', projectName: 'p7', projectPath: '/w/p7', model: 'Gemini', timestampMs: base + 7000, inputTokens: 50, outputTokens: 50, costUsd: 0.05 },
+    { conversationId: 'c-out', projectName: 'outside', projectPath: '/w/outside', model: 'Gemini', timestampMs: base - 10000, inputTokens: 99999, outputTokens: 0, costUsd: 99 }
+  ];
+
+  // Filter through summarizeRequests first to confirm range filtering carries project metadata intact
+  const summary = summarizeRequests(requests, { start: base, end: base + 10000 });
+  const stats = summarizeProjects(summary.requests);
+  assert.equal(stats.some(p => p.name === 'outside'), false);
+
+  const byTokens = distributionProjects(stats, 5);
+  assert.equal(byTokens.length, 6);
+  assert.equal(byTokens[0].name, 'p1');
+  assert.equal(byTokens[0].value, 700);
+  assert.equal(byTokens[5].id, '__other__');
+  assert.equal(byTokens[5].isOther, true);
+  assert.equal(byTokens[5].tokens, 250);
+  assert.equal(byTokens[5].value, 250);
+  assert.equal(byTokens[5].requests, 2);
+  assert.ok(Math.abs(byTokens[5].cost - 0.05) < 1e-9);
+
+  const byCost = distributionProjects(stats, { metric: 'cost', limit: 3 });
+  assert.equal(byCost.length, 4);
+  assert.equal(byCost[0].name, 'p2');
+  assert.equal(byCost[0].value, 0.9);
+  assert.equal(byCost[3].id, '__other__');
+
+  const byRequests = distributionProjects(stats, { metric: 'requests', limit: 2 });
+  assert.equal(byRequests.length, 3);
+  assert.equal(byRequests[0].name, 'p3');
+  assert.equal(byRequests[0].value, 3);
+  assert.equal(byRequests[2].id, '__other__');
+  assert.equal(byRequests[2].value, 5);
+});
+
+test('summarizeRequests computes buffered-tail-aware per-model avgTtftMs while ignoring auxiliary and non-positive samples', () => {
+  const base = Date.UTC(2026, 10, 15, 12, 0, 0);
+  const requests = [
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 1000, inputTokens: 100, outputTokens: 200, ttftMs: 1200, streamingMs: 1000, durationMs: 2200, status: 'success' },
+    { model: 'Gemini 4 Hydrogen (Medium)', timestampMs: base + 2000, inputTokens: 100, outputTokens: 200, ttftMs: 2800, streamingMs: 1000, durationMs: 3800, status: 'success' },
+    // Buffered tail flushes should be excluded when genuine streamed samples exist for the model
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 2200, inputTokens: 100, outputTokens: 1000, ttftMs: 18000, streamingMs: 100, durationMs: 18100, tpsMode: 'whole', status: 'success' },
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 2400, inputTokens: 100, outputTokens: 800, ttftMs: 24000, streamingMs: 200, durationMs: 24200, tpsMode: 'stream', status: 'success' },
+    // Invalid / non-positive / auxiliary samples should be excluded
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 3000, inputTokens: 100, outputTokens: 0, ttftMs: null, status: 'error' },
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 3500, inputTokens: 100, outputTokens: 100, ttftMs: 0, streamingMs: 1000, durationMs: 1000, status: 'success' },
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 4000, inputTokens: 100, outputTokens: 0, ttftMs: -50, status: 'error' },
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 4200, inputTokens: 100, outputTokens: 0, ttftMs: Number.NaN, status: 'error' },
+    { model: 'Gemini 4 Hydrogen (High)', kind: 'compaction', role: 'compaction', timestampMs: base + 5000, inputTokens: 5000, outputTokens: 500, ttftMs: 90000, durationMs: 95000, status: 'success' },
+    { model: 'Gemini 4 Hydrogen (High)', kind: 'checkpoint', role: 'checkpoint', timestampMs: base + 5200, inputTokens: 2000, outputTokens: 200, ttftMs: 45000, durationMs: 46000, status: 'success' },
+    // All-buffered model should fall back to its buffered samples rather than returning null
+    { model: 'Gemini 4 Carbon (High)', timestampMs: base + 5500, inputTokens: 200, outputTokens: 900, ttftMs: 14000, streamingMs: 100, durationMs: 14100, tpsMode: 'whole', status: 'success' },
+    { model: 'Gemini 4 Carbon (Medium)', timestampMs: base + 5700, inputTokens: 200, outputTokens: 1200, ttftMs: 16000, streamingMs: 150, durationMs: 16150, status: 'success' },
+    // Model with no valid positive TTFT samples stays null
+    { model: 'Gemini 4 Neon (High)', timestampMs: base + 6000, inputTokens: 100, outputTokens: 100, ttftMs: null, streamingMs: 1000, durationMs: 1000, status: 'success' },
+    { model: 'Gemini 4 Neon (High)', timestampMs: base + 6200, inputTokens: 100, outputTokens: 100, ttftMs: 0, streamingMs: 1000, durationMs: 1000, status: 'success' }
+  ];
+  const summary = summarizeRequests(requests.reverse(), { start: base, end: base + 10000 }, [{ modelId: 'gemini-4-argon', label: 'Gemini 4 Argon' }]);
+  const hydrogen = summary.models.find(m => m.id === 'gemini-4-hydrogen');
+  const carbon = summary.models.find(m => m.id === 'gemini-4-carbon');
+  const neon = summary.models.find(m => m.id === 'gemini-4-neon');
+  const argon = summary.models.find(m => m.id === 'gemini-4-argon');
+  assert.equal(hydrogen.avgTtftMs, 2000);
+  assert.equal(carbon.avgTtftMs, 15000);
+  assert.equal(neon.avgTtftMs, null);
+  assert.equal(argon.avgTtftMs, null);
+  const stats = ({ avgTtftMs, p50TtftMs, p90TtftMs, lastTtftMs, bufferedTtftCount }) =>
+    [avgTtftMs, p50TtftMs, p90TtftMs, lastTtftMs, bufferedTtftCount];
+  assert.deepEqual(stats(summary), [2000, 2000, 2640, 2800, 4]);
+  assert.deepEqual(stats(hydrogen), [2000, 2000, 2640, 2800, 2]);
+  assert.deepEqual(stats(carbon), [15000, 15000, 15800, 16000, 2]);
+  assert.deepEqual(stats(neon), [null, null, null, null, 0]);
+  assert.deepEqual(stats(argon), [null, null, null, null, 0]);
+});
+
+test('cache anomalies compare requests within the same reasoning tier', () => {
+  const base = { conversationId: 'tier', status: 'success' };
+  const row = (id, tier, timestampMs, cacheReadTokens) => ({
+    ...base, id, model: `Gemini 4 Carbon (${tier})`, timestampMs, inputTokens: 22000 - cacheReadTokens, cacheReadTokens
+  });
+  const anomalies = annotateCacheAnomalies([
+    row('medium-warm', 'Medium', 1000, 20000),
+    row('high-cold', 'High', 2000, 0),
+    row('high-warm', 'High', 3000, 21000),
+    row('high-cleared', 'High', 4000, 0)
+  ]);
+  assert.equal(anomalies.has('high-cold'), false);
+  assert.equal(anomalies.get('high-cleared')?.kind, 'cleared');
+});
+
+test('resolveRequestSpeed returns null tps for zero-output timed requests instead of 0 tok/s', () => {
+  const zero = resolveRequestSpeed({ outputTokens: 0, ttftMs: 1200, streamingMs: 300 });
+  assert.equal(zero.tps, null);
+  assert.equal(zero.wholeTps, null);
+  assert.equal(zero.tpsMode, null);
+  assert.equal(zero.durationMs, 1500);
+
+  const positive = resolveRequestSpeed({ outputTokens: 100, ttftMs: 500, streamingMs: 2000 });
+  assert.equal(positive.tps, 50);
+  assert.equal(positive.wholeTps, 40);
+  assert.equal(positive.tpsMode, 'stream');
 });

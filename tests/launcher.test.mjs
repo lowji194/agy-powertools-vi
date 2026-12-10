@@ -18,6 +18,7 @@ import {
   resolveMacSourceApp,
   manualLaunchCommand,
   shouldPromptPostUpdate,
+  maybePromptPostUpdateRelaunch,
   shouldAutoRelaunchProxy,
   shouldAutoRelaunchMac,
   maybeAutoRelaunchMac,
@@ -333,6 +334,45 @@ test('executable discovery, post-update prompt guards, and relaunch scheduling p
     assert.deepEqual(job.args, ['--remote-debugging-port=0']);
     assert.equal(shouldPromptPostUpdate({ dataDir, installDir, env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5000' }, now: now + 1000 }).prompt, false);
     assert.equal(shouldPromptPostUpdate({ dataDir, installDir, env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:6000' }, now: now + 1000 }).reason, 'cooldown');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows missing-debug recovery relaunches silently without a confirmation dialog', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-silent-relaunch-'));
+  try {
+    const appRoot = join(root, 'Programs', 'antigravity');
+    const binDir = join(appRoot, 'resources', 'bin');
+    const installDir = join(root, 'installed');
+    const dataDir = join(root, 'data');
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(installDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    const exe = join(appRoot, 'Antigravity.exe');
+    const lsExe = join(binDir, 'language_server.exe');
+    writeFileSync(exe, '');
+    writeFileSync(lsExe, '');
+    const receipt = join(installDir, '.agy-install.json');
+    writeFileSync(receipt, '{}');
+    const now = Date.now();
+    const oldDate = new Date(now - 5 * 60 * 1000);
+    utimesSync(receipt, oldDate, oldDate);
+    const calls = [];
+    const result = maybePromptPostUpdateRelaunch({
+      dataDir,
+      installDir,
+      platform: 'win32',
+      home: root,
+      now,
+      env: { ANTIGRAVITY_AGENTAPI_EXE: lsExe, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5000' },
+      relaunch: options => { calls.push(options); return { scheduled: true }; }
+    });
+    assert.equal(result.prompted, false);
+    assert.equal(result.autoRelaunched, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].platform, 'win32');
+    assert.equal(JSON.parse(readFileSync(join(dataDir, 'relaunch-state.json'), 'utf8')).lastPromptLsAddress, '127.0.0.1:5000');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

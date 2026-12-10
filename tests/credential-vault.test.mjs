@@ -3,16 +3,25 @@ import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   ACTIVE_TARGET,
   ACTIVE_USERNAME,
+  SECRET_SERVICE,
+  VAULT_SERVICE,
   buildMacKeychainReadScript,
   buildMacKeychainWriteScript,
   createCredentialVault,
+  deleteSecret,
   extractCredentialEmail,
   extractCredentialMeta,
   extractCredentialRefreshHash,
-  vaultTargetFor
+  readSecret,
+  secretTargetFor,
+  vaultTargetFor,
+  writeSecret
 } from '../lib/credential-vault.mjs';
 
 test('vaultTargetFor validates account IDs and rejects invalid or injection-like names', () => {
@@ -209,12 +218,18 @@ test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_em
   }), 'utf8').toString('base64')}`;
   const goKeyringDouble = `go-keyring-base64:${Buffer.from(goKeyringSingle, 'utf8').toString('base64')}`;
   const goKeyringTriple = `go-keyring-base64:${Buffer.from(goKeyringDouble, 'utf8').toString('base64')}`;
+  const escapedDecoyPayload = JSON.stringify({
+    note: '"id_token_email":"fake@example.com","refresh_token":"rt-fake"',
+    id_token_email: 'Escaped@Example.com',
+    token: { refresh_token: 'rt-escaped-1' }
+  });
   const expectedRfA = createHash('sha256').update('rt-a').digest('hex').slice(0, 12);
   const expectedRfBeta = createHash('sha256').update('rt-beta-123').digest('hex').slice(0, 12);
   const expectedRfMac = createHash('sha256').update('rt-mac-001').digest('hex').slice(0, 12);
+  const expectedRfEscaped = createHash('sha256').update('rt-escaped-1').digest('hex').slice(0, 12);
   const verifyScript = [
     addTypeBlock,
-    '$cases = @($env:AGY_TEST_C1, $env:AGY_TEST_C2, $env:AGY_TEST_C3, $env:AGY_TEST_C4, $env:AGY_TEST_C5, $env:AGY_TEST_C6, $env:AGY_TEST_C7, $env:AGY_TEST_C8)',
+    '$cases = @($env:AGY_TEST_C1, $env:AGY_TEST_C2, $env:AGY_TEST_C3, $env:AGY_TEST_C4, $env:AGY_TEST_C5, $env:AGY_TEST_C6, $env:AGY_TEST_C7, $env:AGY_TEST_C8, $env:AGY_TEST_C9)',
     '$out = foreach ($c in $cases) {',
     '  $b = [System.Text.Encoding]::UTF8.GetBytes($c)',
     '  ([AgyWinCred]::ExtractEmail($b)) + ":" + ([AgyWinCred]::ExtractRefreshHash($b))',
@@ -237,7 +252,8 @@ test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_em
         AGY_TEST_C5: goKeyringSingle,
         AGY_TEST_C6: goKeyringDouble,
         AGY_TEST_C7: goKeyringTriple,
-        AGY_TEST_C8: 'go-keyring-base64:!!!not-base64!!!'
+        AGY_TEST_C8: 'go-keyring-base64:!!!not-base64!!!',
+        AGY_TEST_C9: escapedDecoyPayload
       }
     }
   );
@@ -245,8 +261,79 @@ test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_em
   const line = String(res.stdout || '').trim().split(/\r?\n/).filter(Boolean).at(-1) || '';
   assert.equal(
     line,
-    `alpha@example.com:${expectedRfA}|real@example.com:|beta@example.com:${expectedRfBeta}|:|mac@example.com:${expectedRfMac}|mac@example.com:${expectedRfMac}|:|:`
+    `alpha@example.com:${expectedRfA}|real@example.com:|beta@example.com:${expectedRfBeta}|:|mac@example.com:${expectedRfMac}|mac@example.com:${expectedRfMac}|:|:|escaped@example.com:${expectedRfEscaped}`
   );
+});
+
+test('PR #102: credential vault fails closed on unextractable email, invalid expectedEmail, and expectedHash mismatch across backends', () => {
+  const raw = JSON.stringify({ id_token_email: 'Test@example.invalid', token: { refresh_token: 'rt-1' } });
+  const wrap = text => 'go-keyring-base64:' + Buffer.from(text).toString('base64');
+  let macSecret = wrap(raw);
+  const macWrites = [];
+  const macVault = createCredentialVault({
+    platform: 'darwin',
+    runSpawn(cmd, args, opts) {
+      if (cmd === '/usr/bin/osascript') return { status: 1 };
+      if (args.includes('-w')) return { status: 0, stdout: Buffer.from(macSecret + '\n') };
+      macWrites.push(opts.input);
+      return { status: 0 };
+    }
+  });
+  const okHash = macVault.inspectActive().hash;
+  assert.equal(macVault.saveActiveTo('acct-test', { expectedEmail: 'test@example.invalid', expectedHash: okHash }).ok, true);
+  assert.equal(macWrites.length, 1);
+  // expectedHash mismatch blocks write
+  const staleHashRes = macVault.saveActiveTo('acct-test', { expectedEmail: 'test@example.invalid', expectedHash: '000000000000' });
+  assert.equal(staleHashRes.ok, false);
+  assert.match(staleHashRes.error, /changed/);
+  // Invalid expectedEmail fails closed before reading
+  assert.equal(macVault.saveActiveTo('acct-test', { expectedEmail: 'not-an-email' }).ok, false);
+  // Opaque / malformed / missing-email / over-nested secrets MUST fail closed with mismatch: true
+  for (const bad of [wrap(raw) + '!', wrap('opaque'), wrap(JSON.stringify({})), wrap(wrap(wrap(raw)))]) {
+    macSecret = bad;
+    assert.equal(macVault.inspectActive().email, undefined);
+    const res = macVault.restoreToActive('acct-test', { expectedEmail: 'test@example.invalid' });
+    assert.equal(res.ok, false);
+    assert.equal(res.mismatch, true);
+    assert.equal(res.actualEmail, '');
+  }
+  assert.equal(macWrites.length, 1);
+
+  // Linux: opaque token fails closed when expectedEmail is specified
+  const linuxOps = [];
+  const linuxVault = createCredentialVault({
+    platform: 'linux',
+    wsl: false,
+    runSpawn(_cmd, args) {
+      linuxOps.push(args[0]);
+      if (args[0] === 'lookup') return { status: 0, stdout: Buffer.from('opaque-token') };
+      return { status: 0, stdout: '' };
+    }
+  });
+  const linuxBlocked = linuxVault.saveActiveTo('acct-test', { expectedEmail: 'test@example.invalid' });
+  assert.equal(linuxBlocked.ok, false);
+  assert.equal(linuxBlocked.mismatch, true);
+  assert.equal(linuxBlocked.actualEmail, '');
+  assert.equal(linuxOps.includes('store'), false);
+
+  // Windows: forwards AGY_CRED_EXPECTED_HASH and fails closed on empty actualEmail mismatch JSON
+  const winEnvs = [];
+  const winVault = createCredentialVault({
+    platform: 'win32',
+    runSpawn(_cmd, _args, opts) {
+      winEnvs.push(opts.env);
+      return {
+        status: 1,
+        stdout: '{"ok":false,"mismatch":true,"actualEmail":"","expectedEmail":"test@example.invalid","error":"credential email mismatch"}\n',
+        stderr: ''
+      };
+    }
+  });
+  const winBlocked = winVault.restoreToActive('acct-test', { expectedEmail: 'test@example.invalid', expectedHash: 'AABBCCDDEEFF' });
+  assert.equal(winBlocked.ok, false);
+  assert.equal(winBlocked.mismatch, true);
+  assert.equal(winBlocked.actualEmail, '');
+  assert.equal(winEnvs[0].AGY_CRED_EXPECTED_HASH, 'AABBCCDDEEFF');
 });
 
 test('extractCredentialMeta unwraps go-keyring-base64: with depth <= 2, computes refreshHash, and blocks mismatched macOS writes (Issues #95 & #97)', () => {
@@ -561,3 +648,254 @@ if (process.platform === 'darwin') {
     }
   });
 }
+
+test('secretTargetFor generates deterministic SHA-256 keys under SECRET_SERVICE isolated from account OAuth slots', () => {
+  assert.equal(SECRET_SERVICE, 'agy-powertools-secret');
+  const expectedOpenAi = `agy-powertools-secret:${createHash('sha256').update('ai:openai', 'utf8').digest('hex').slice(0, 32)}`;
+  assert.equal(secretTargetFor('ai:openai'), expectedOpenAi);
+  assert.equal(secretTargetFor('  ai:openai  '), expectedOpenAi);
+  assert.notEqual(secretTargetFor('ai:openai'), secretTargetFor('ai:anthropic'));
+  assert.equal(
+    secretTargetFor('ai:openai', { wslDistro: 'Ubuntu-24.04' }),
+    `agy-powertools-secret:wsl:Ubuntu-24.04:${createHash('sha256').update('ai:openai', 'utf8').digest('hex').slice(0, 32)}`
+  );
+
+  // Even hostile scope keys matching account targets stay strictly isolated under SECRET_SERVICE
+  const hostileActive = secretTargetFor(ACTIVE_TARGET);
+  const hostileAcct = secretTargetFor(vaultTargetFor('acct-1'));
+  assert.ok(hostileActive.startsWith(`${SECRET_SERVICE}:`));
+  assert.notEqual(hostileActive, ACTIVE_TARGET);
+  assert.ok(hostileAcct.startsWith(`${SECRET_SERVICE}:`));
+  assert.notEqual(hostileAcct, vaultTargetFor('acct-1'));
+
+  for (const bad of ['', '   ', null, undefined, 123, 'bad\nkey', 'bad\0key', 'x'.repeat(257)]) {
+    assert.throws(() => secretTargetFor(bad), /凭据标识/);
+  }
+});
+
+test('writeSecret, readSecret, and deleteSecret round-trip across Windows, WSL2, macOS, and Linux without leaking secrets in argv or touching account OAuth slots', () => {
+  // 1. Windows Credential Manager + isolation from account OAuth slots
+  const winStore = new Map([[ACTIVE_TARGET, Buffer.from('{"id_token_email":"oauth@example.com"}').toString('base64')]]);
+  const winCalls = [];
+  const winOpts = {
+    platform: 'win32',
+    runSpawn(cmd, args, opts) {
+      winCalls.push({ cmd, args, env: opts.env, input: opts.input });
+      const op = opts.env.AGY_CRED_OP;
+      if (op === 'write') {
+        winStore.set(opts.env.AGY_CRED_DST, opts.input);
+        return { status: 0, stdout: '{"ok":true,"bytes":16,"hash":"112233445566"}\n', stderr: '' };
+      }
+      if (op === 'read') {
+        const val = winStore.get(opts.env.AGY_CRED_SRC);
+        return {
+          status: 0,
+          stdout: JSON.stringify(val ? { ok: true, exists: true, bytes: 16, hash: '112233445566', data: val } : { ok: true, exists: false, hash: '', data: '' }) + '\n',
+          stderr: ''
+        };
+      }
+      if (op === 'remove') {
+        winStore.delete(opts.env.AGY_CRED_SRC);
+        return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
+      }
+      if (op === 'has' || op === 'inspect') {
+        const val = winStore.get(opts.env.AGY_CRED_SRC);
+        return { status: 0, stdout: JSON.stringify({ ok: true, exists: Boolean(val), hash: val ? 'AABBCCDDEEFF' : '' }) + '\n', stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    }
+  };
+  assert.deepEqual(readSecret('ai:openai', winOpts), { ok: true, exists: false, value: '', available: true, reason: '' });
+  assert.deepEqual(writeSecret('ai:openai', 'sk-win-secret-999', winOpts), { ok: true, available: true, reason: '' });
+  assert.equal(winCalls.at(-1).args.join(' ').includes('sk-win-secret-999'), false);
+  assert.equal(winCalls.at(-1).env.AGY_CRED_DST, secretTargetFor('ai:openai'));
+  assert.deepEqual(readSecret('ai:openai', winOpts), { ok: true, exists: true, value: 'sk-win-secret-999', available: true, reason: '' });
+  assert.deepEqual(deleteSecret('ai:openai', winOpts), { ok: true, available: true, reason: '' });
+  assert.deepEqual(readSecret('ai:openai', winOpts), { ok: true, exists: false, value: '', available: true, reason: '' });
+  // Account OAuth slot remained completely untouched
+  assert.equal(winStore.has(ACTIVE_TARGET), true);
+  assert.equal(createCredentialVault(winOpts).has(ACTIVE_TARGET), true);
+
+  // 2. WSL2 hybrid Win32 CredMan
+  const wslStore = new Map();
+  const wslOpts = {
+    platform: 'linux',
+    wsl: true,
+    env: { WSL_DISTRO_NAME: 'Ubuntu-24.04' },
+    runSpawn(_cmd, _args, opts) {
+      const op = opts.env.AGY_CRED_OP;
+      assert.ok(opts.env.WSLENV.includes('AGY_CRED_OP'));
+      if (op === 'write') {
+        wslStore.set(opts.env.AGY_CRED_DST, opts.input);
+        return { status: 0, stdout: '{"ok":true,"bytes":12,"hash":"AABBCCDDEEFF"}\n', stderr: '' };
+      }
+      if (op === 'read') {
+        const val = wslStore.get(opts.env.AGY_CRED_SRC);
+        return { status: 0, stdout: JSON.stringify({ ok: true, exists: Boolean(val), data: val || '' }) + '\n', stderr: '' };
+      }
+      if (op === 'remove') {
+        wslStore.delete(opts.env.AGY_CRED_SRC);
+        return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    }
+  };
+  assert.equal(writeSecret('translate:azure', 'az-wsl-key', wslOpts).ok, true);
+  assert.equal(wslStore.has(secretTargetFor('translate:azure', { wslDistro: 'Ubuntu-24.04' })), true);
+  assert.equal(readSecret('translate:azure', wslOpts).value, 'az-wsl-key');
+  assert.equal(deleteSecret('translate:azure', wslOpts).ok, true);
+  assert.equal(readSecret('translate:azure', wslOpts).value, '');
+
+  // 3. macOS Keychain (distinct service = SECRET_SERVICE, never touches VAULT_SERVICE)
+  const macStore = new Map([[`${VAULT_SERVICE}\0acct-1`, 'oauth-account-token']]);
+  const macCalls = [];
+  const macOpts = {
+    platform: 'darwin',
+    runSpawn(cmd, args, opts) {
+      macCalls.push({ cmd, args, input: opts?.input });
+      if (cmd === '/usr/bin/security' && args[0] === 'find-generic-password') {
+        const svc = args[args.indexOf('-s') + 1];
+        const acct = args[args.indexOf('-a') + 1];
+        const val = macStore.get(`${svc}\0${acct}`);
+        if (val == null) return { status: 44, stdout: '', stderr: 'not found' };
+        return { status: 0, stdout: Buffer.from(val + '\n', 'utf8') };
+      }
+      if (cmd === '/usr/bin/security' && args[0] === '-i') {
+        const line = String(opts?.input || '');
+        const hexM = line.match(/^add-generic-password -U -s ("[^"]+") -a ("[^"]+") -X ([0-9a-f]+)\n$/i);
+        assert.ok(hexM, 'expected -X hex write for short secret');
+        macStore.set(`${JSON.parse(hexM[1])}\0${JSON.parse(hexM[2])}`, Buffer.from(hexM[3], 'hex').toString('utf8'));
+        return { status: 0, stdout: '' };
+      }
+      if (cmd === '/usr/bin/security' && args[0] === 'delete-generic-password') {
+        const svc = args[args.indexOf('-s') + 1];
+        const acct = args[args.indexOf('-a') + 1];
+        macStore.delete(`${svc}\0${acct}`);
+        return { status: 0, stdout: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    }
+  };
+  assert.equal(writeSecret('ai:gemini', 'AIza-mac-key', macOpts).ok, true);
+  assert.equal(macCalls.at(-1).args.join(' ').includes('AIza-mac-key'), false);
+  const macKeyHash = secretTargetFor('ai:gemini').slice(`${SECRET_SERVICE}:`.length);
+  assert.equal(macStore.get(`${SECRET_SERVICE}\0${macKeyHash}`), 'AIza-mac-key');
+  assert.equal(readSecret('ai:gemini', macOpts).value, 'AIza-mac-key');
+  assert.equal(deleteSecret('ai:gemini', macOpts).ok, true);
+  assert.equal(readSecret('ai:gemini', macOpts).value, '');
+  assert.equal(macStore.get(`${VAULT_SERVICE}\0acct-1`), 'oauth-account-token');
+
+  // 4. Linux secret-tool (requires desktop keyring env, passes secret via stdin, uses SECRET_SERVICE)
+  const linuxStore = new Map([[`${VAULT_SERVICE}\0acct-1`, 'linux-oauth-token']]);
+  const linuxCalls = [];
+  const linuxOpts = {
+    platform: 'linux',
+    wsl: false,
+    env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+    runSpawn(cmd, args, opts) {
+      linuxCalls.push({ cmd, args, input: opts?.input ? Buffer.from(opts.input).toString('utf8') : '' });
+      const svc = args[args.indexOf('service') + 1];
+      const acct = args[args.indexOf('username') + 1];
+      if (args[0] === 'store') {
+        linuxStore.set(`${svc}\0${acct}`, Buffer.from(opts.input).toString('utf8'));
+        return { status: 0, stdout: '' };
+      }
+      if (args[0] === 'lookup') {
+        const val = linuxStore.get(`${svc}\0${acct}`);
+        if (val == null) return { status: 1, stdout: '', stderr: '' };
+        return { status: 0, stdout: Buffer.from(val, 'utf8') };
+      }
+      if (args[0] === 'clear') {
+        linuxStore.delete(`${svc}\0${acct}`);
+        return { status: 0, stdout: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    }
+  };
+  assert.equal(writeSecret('ai:anthropic', 'sk-ant-linux-1', linuxOpts).ok, true);
+  assert.equal(linuxCalls.at(-1).args.includes('sk-ant-linux-1'), false);
+  assert.equal(linuxCalls.at(-1).args[linuxCalls.at(-1).args.indexOf('service') + 1], SECRET_SERVICE);
+  assert.equal(readSecret('ai:anthropic', linuxOpts).value, 'sk-ant-linux-1');
+  assert.equal(deleteSecret('ai:anthropic', linuxOpts).ok, true);
+  assert.equal(readSecret('ai:anthropic', linuxOpts).value, '');
+  assert.equal(linuxStore.get(`${VAULT_SERVICE}\0acct-1`), 'linux-oauth-token');
+});
+
+test('generic secret vault fails closed with vault-unavailable across OS backends and never writes plaintext files to disk', () => {
+  const scratchHome = mkdtempSync(join(tmpdir(), 'agy-secret-failclosed-'));
+  try {
+    // 1. Unsupported platform
+    const unsupWrite = writeSecret('ai:openai', 'sk-never-disk', { platform: 'freebsd', home: scratchHome });
+    assert.equal(unsupWrite.ok, false);
+    assert.equal(unsupWrite.available, false);
+    assert.equal(unsupWrite.reason, 'vault-unavailable');
+    const unsupRead = readSecret('ai:openai', { platform: 'freebsd', home: scratchHome });
+    assert.equal(unsupRead.ok, false);
+    assert.equal(unsupRead.available, false);
+    assert.equal(unsupRead.reason, 'vault-unavailable');
+    assert.equal(unsupRead.value, '');
+
+    // 2. Headless Linux without D-Bus / DISPLAY / WAYLAND_DISPLAY
+    let spawnCalled = false;
+    const headlessOpts = {
+      platform: 'linux',
+      wsl: false,
+      home: scratchHome,
+      env: {},
+      runSpawn() { spawnCalled = true; return { status: 0 }; }
+    };
+    const headlessWrite = writeSecret('ai:openai', 'sk-never-disk', headlessOpts);
+    assert.equal(headlessWrite.ok, false);
+    assert.equal(headlessWrite.available, false);
+    assert.equal(headlessWrite.reason, 'vault-unavailable');
+    assert.equal(spawnCalled, false);
+
+    // 3. Linux without secret-tool (ENOENT)
+    const noToolOpts = {
+      platform: 'linux',
+      wsl: false,
+      home: scratchHome,
+      env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+      runSpawn: () => ({ status: null, error: Object.assign(new Error('spawn secret-tool ENOENT'), { code: 'ENOENT' }) })
+    };
+    assert.equal(writeSecret('ai:openai', 'sk-never-disk', noToolOpts).reason, 'vault-unavailable');
+    assert.equal(readSecret('ai:openai', noToolOpts).reason, 'vault-unavailable');
+    assert.equal(deleteSecret('ai:openai', noToolOpts).reason, 'vault-unavailable');
+
+    // 4. macOS locked keychain (-25308 / interaction not allowed)
+    const lockedMacOpts = {
+      platform: 'darwin',
+      home: scratchHome,
+      runSpawn: () => ({ status: 36, stdout: '', stderr: 'security: SecKeychainItemCopyContent: User interaction is not allowed. (-25308)' })
+    };
+    const macWrite = writeSecret('ai:openai', 'sk-never-disk', lockedMacOpts);
+    assert.equal(macWrite.ok, false);
+    assert.equal(macWrite.available, false);
+    assert.equal(macWrite.reason, 'vault-unavailable');
+    const macRead = readSecret('ai:openai', lockedMacOpts);
+    assert.equal(macRead.ok, false);
+    assert.equal(macRead.available, false);
+    assert.equal(macRead.reason, 'vault-unavailable');
+
+    // 5. Windows / WSL2 with powershell.exe unavailable (ENOENT)
+    const noPsOpts = {
+      platform: 'win32',
+      home: scratchHome,
+      runSpawn: () => ({ status: null, stdout: '', stderr: '', error: Object.assign(new Error('spawn powershell.exe ENOENT'), { code: 'ENOENT' }) })
+    };
+    assert.equal(writeSecret('ai:openai', 'sk-never-disk', noPsOpts).reason, 'vault-unavailable');
+    assert.equal(readSecret('ai:openai', noPsOpts).reason, 'vault-unavailable');
+    assert.equal(deleteSecret('ai:openai', noPsOpts).reason, 'vault-unavailable');
+
+    // 6. Validation errors (empty secret, invalid scope)
+    const validOpts = { platform: 'win32', runSpawn: () => ({ status: 0, stdout: '{"ok":true}\n', stderr: '' }) };
+    assert.equal(writeSecret('ai:openai', '', validOpts).reason, 'invalid-value');
+    assert.equal(readSecret('', validOpts).reason, 'invalid-scope');
+    assert.equal(deleteSecret('bad\nscope', validOpts).reason, 'invalid-scope');
+
+    // 7. Zero plaintext files created on disk in home directory!
+    assert.deepEqual(readdirSync(scratchHome), []);
+  } finally {
+    rmSync(scratchHome, { recursive: true, force: true });
+  }
+});

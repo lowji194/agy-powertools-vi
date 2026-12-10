@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,readdirSync,rmSync,symlinkSync,unlinkSync,lstatSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,readdirSync,rmSync,symlinkSync,unlinkSync,lstatSync,renameSync,realpathSync} from 'node:fs';
 import {join,resolve,parse as parsePath} from 'node:path';
 import {tmpdir} from 'node:os';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
+import vm from 'node:vm';
 import {collectPackage,writePackage,encodePackage,decodePackage,validatePackage,sha256,releaseName} from '../lib/package.mjs';
-import {installationPaths,installPlugin,uninstallPlugin,atomicJson,assertOwnedPath} from '../lib/lifecycle.mjs';
-import {runUpdateJob,updateStatus,startUpdate} from '../lib/update-manager.mjs';
+import {installationPaths,maintenancePaths,installPlugin,uninstallPlugin,atomicJson,assertOwnedPath} from '../lib/lifecycle.mjs';
+import {runUpdateJob,updateStatus,updateState,startUpdate} from '../lib/update-manager.mjs';
 import {serveRuntime,stopRuntimes,waitForRuntime,runtimeRecords} from '../lib/runtime-control.mjs';
 import {createPricingStore} from '../lib/pricing.mjs';
+import {startNativeIntegration} from '../lib/native-host.mjs';
 
 const original=collectPackage(resolve('.')),stop=async()=>{};
 test('发布包排除本地字体验证记录和效果图目录', () => {
@@ -154,7 +156,8 @@ test('a separate update helper survives replacing its installed origin and confi
     timer=setInterval(async()=>{try{if(!newClose&&!starting&&JSON.parse(readFileSync(join(s.paths.installed,'plugin.json'))).version===newer.version&&JSON.parse(readFileSync(s.paths.config)).plugins['agy-powertools'].enabled){starting=true;newClose=await serveRuntime({directory,version:newer.version,stop:async()=>{},health:async()=>({healthy:true}),exit:()=>{}});}}catch{}},25);
     const name=releaseName(newer.version);
     await startUpdate({home:s.home,currentVersion:older.version,expectedVersion:newer.version,project:{githubUrl:'https://github.com/test/project'},fetcher:async()=>new Response(JSON.stringify({tag_name:'v'+newer.version,assets:[{name,state:'uploaded',digest:'sha256:'+sha256(bytes)}]})),launch:async(script,plan)=>{
-      const child=spawn(process.execPath,['--import',pathToFileURL(fetchModule).href,script,plan],{cwd:s.root,windowsHide:true,stdio:['ignore','pipe','pipe']});let error='';child.stderr.on('data',chunk=>{error+=chunk;});childPromise=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',code=>code===0?resolve():reject(Error(error||'worker failed')));});await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});return child.pid;
+      const env={...process.env};for(const key of ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'])delete env[key];
+      const child=spawn(process.execPath,['--import',pathToFileURL(fetchModule).href,script,plan],{cwd:s.root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});let error='';child.stderr.on('data',chunk=>{error+=chunk;});childPromise=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',code=>code===0?resolve():reject(Error(error||'worker failed')));});await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});return child.pid;
     }});
     await childPromise;assert.equal(updateStatus(s.home).status,'completed');assert.equal(JSON.parse(readFileSync(join(s.paths.installed,'plugin.json'))).version,newer.version);assert.ok(newClose);assert.equal(readdirSync(join(s.paths.data,'jobs')).length,0);
   }finally{clearInterval(timer);await oldClose?.();await newClose?.();s.clean();}
@@ -223,107 +226,173 @@ test('package excludes docs/images screenshots, bootstrap copies all worker impo
   }
 });
 
-test('release includes locale modules, static Windows relaunch scripts, and omits localized repository guides', () => {
+test('release includes locale modules, Beta AI runtime files, static Windows relaunch scripts, and omits localized repository guides', () => {
   const names = new Set(original.files.map(file=>file.path));
-  for (const lang of ['index','fr','ja','ko','de','es','ru','vi']) assert.ok(names.has(`lib/locales/${lang}.mjs`));
+  for (const lang of ['index','fr','ja','ko','de','es','ru','vi','pt-BR','tr']) assert.ok(names.has(`lib/locales/${lang}.mjs`));
+  assert.ok(names.has('lib/atomic-fs.mjs'));
+  for (const betaFile of ['lib/ai-provider.mjs','lib/translator.mjs','lib/intent-predictor.mjs','lib/native-beta-ai.js']) {
+    assert.ok(names.has(betaFile), `missing required Beta file ${betaFile}`);
+    const stripped = structuredClone(original);
+    stripped.files = stripped.files.filter(f => f.path !== betaFile);
+    assert.throws(() => validatePackage(stripped), /缺少必要文件/);
+  }
   assert.ok(names.has('scripts/relaunch-worker.mjs'));
   assert.ok(names.has('scripts/relaunch-antigravity.cmd'));
   assert.ok(names.has('scripts/relaunch-antigravity.vbs'));
+  assert.ok(names.has('scripts/launch-macos.mjs'));
   assert.ok(![...names].some(name=>/^docs\/README_/.test(name)));
 });
 
-test('Issue #96: top-level .gemini symlink/junction supports install, in-app update, and uninstall while still rejecting dangling or inner links', async () => {
-  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
-  const root = mkdtempSync(join(tmpdir(), 'agy-gemini-link-'));
-  const home = join(root, 'home');
-  const targetGemini = join(root, 'shared-gemini');
-  mkdirSync(home, { recursive: true });
-  mkdirSync(join(targetGemini, 'config'), { recursive: true });
-  const paths = installationPaths(home);
-  symlinkSync(targetGemini, paths.root, linkType);
-  atomicJson(paths.config, { plugins: { other: { enabled: true } }, userSettings: { language: 'zh-CN' } });
+function relocateGemini(s){
+  const target=join(s.root,'relocated gemini');
+  renameSync(s.paths.root,target);
+  symlinkSync(target,s.paths.root,process.platform==='win32'?'junction':'dir');
+  return target;
+}
 
+test('Issue #96: Windows relocated .gemini junction supports install, update handoff, mid-operation TOCTOU pinning, and uninstall while rejecting inner/dangling/root links', { skip: process.platform !== 'win32' }, async () => {
+  const s = sandbox();
   try {
-    // installationPaths keeps logical paths.root without rewriting via realpathSync
-    assert.equal(paths.root, join(resolve(home), '.gemini'));
-    assert.equal(lstatSync(paths.root).isSymbolicLink(), true);
+    const targetGemini = relocateGemini(s);
+    const marker = join(targetGemini, 'keep.txt');
+    writeFileSync(marker, 'keep');
 
-    // 1. Fresh install through .gemini junction/symlink succeeds
-    const installed = await installPlugin({ bundle: older, home, stop });
+    // installationPaths keeps logical paths.root; maintenancePaths pins real destination
+    const realTargetGemini = realpathSync.native ? realpathSync.native(targetGemini) : realpathSync(targetGemini);
+    assert.equal(s.paths.root, join(resolve(s.home), '.gemini'));
+    assert.equal(lstatSync(s.paths.root).isSymbolicLink(), true);
+    assert.equal(maintenancePaths(s.home).root, realTargetGemini);
+
+    // 1. Fresh install + startUpdate + runUpdateJob through .gemini junction succeed
+    const installed = await installPlugin({ bundle: older, home: s.home, stop });
     assert.equal(installed.version, older.version);
-    assert.equal(JSON.parse(readFileSync(join(paths.installed, 'plugin.json'), 'utf8')).version, older.version);
     assert.equal(JSON.parse(readFileSync(join(targetGemini, 'config', 'plugins', 'agy-powertools', 'plugin.json'), 'utf8')).version, older.version);
 
-    // 2. In-app update (runUpdateJob) through .gemini junction/symlink succeeds
-    const bytes = encodePackage(newer);
-    const job = join(paths.data, 'jobs', 'link-update');
-    mkdirSync(job, { recursive: true });
-    const plan = {
-      format: 1,
-      home,
-      version: newer.version,
-      job,
-      asset: {
-        name: releaseName(newer.version),
-        url: 'https://github.com/test/project/releases/download/v2.14.0/package.bundle.gz',
-        sha256: sha256(bytes)
+    const bytes = encodePackage(newer), name = releaseName(newer.version);
+    let plan;
+    await startUpdate({
+      home: s.home,
+      currentVersion: older.version,
+      expectedVersion: newer.version,
+      project: { githubUrl: 'https://github.com/test/project' },
+      fetcher: async () => Response.json({ tag_name: 'v' + newer.version, assets: [{ name, state: 'uploaded', digest: 'sha256:' + sha256(bytes) }] }),
+      launch: async (script, file) => {
+        assert.ok(existsSync(script));
+        plan = JSON.parse(readFileSync(file, 'utf8'));
+        return process.pid;
       }
-    };
+    });
+    assert.equal(plan.home, s.home);
+    assert.equal(plan.expectedRoot, realTargetGemini);
+    assert.equal(updateStatus(s.home).status, 'preparing');
     await runUpdateJob(plan, {
       fetcher: async () => new Response(bytes),
       verify: async ({ paths: p, version }) => {
         assert.equal(JSON.parse(readFileSync(join(p.installed, 'plugin.json'), 'utf8')).version, version);
       }
     });
-    assert.equal(updateStatus(home).status, 'completed');
-    assert.equal(JSON.parse(readFileSync(join(paths.installed, 'plugin.json'), 'utf8')).version, newer.version);
+    assert.equal(updateStatus(s.home).status, 'completed');
+    assert.equal(existsSync(plan.job), false);
+    assert.equal(JSON.parse(readFileSync(join(targetGemini, 'config', 'plugins', 'agy-powertools', 'plugin.json'), 'utf8')).version, newer.version);
 
-    // 3. Symlink/junction INSIDE paths.installed is STILL strictly rejected (including runUpdateJob jobs dir)
+    // 2. Mid-operation TOCTOU junction swap is caught by assertPinnedPath without touching swapped target
+    const swappedTarget = join(s.root, 'swapped-gemini');
+    mkdirSync(join(swappedTarget, 'config', 'plugins', 'agy-powertools'), { recursive: true });
+    writeFileSync(join(swappedTarget, 'sentinel.txt'), 'untouched');
+    await assert.rejects(() => installPlugin({
+      bundle: original,
+      home: s.home,
+      stop: async () => {
+        unlinkSync(s.paths.root);
+        symlinkSync(swappedTarget, s.paths.root, 'junction');
+      }
+    }), /目录已更改/);
+    assert.equal(readFileSync(join(swappedTarget, 'sentinel.txt'), 'utf8'), 'untouched');
+    // Restore original junction and verify uninstall leaves junction + marker intact
+    unlinkSync(s.paths.root);
+    symlinkSync(targetGemini, s.paths.root, 'junction');
+
+    const removed = await uninstallPlugin({ home: s.home, purge: true, stop });
+    assert.equal(removed.removed, true);
+    assert.equal(lstatSync(s.paths.root).isSymbolicLink(), true);
+    assert.equal(readFileSync(marker, 'utf8'), 'keep');
+    assert.equal(existsSync(s.paths.installed), false);
+    assert.equal(existsSync(s.paths.data), false);
+  } finally {
+    s.clean();
+  }
+});
+
+test('Issue #96 & PR #103: nested data links, home symlinks, dangling/volume-root links, and POSIX .gemini symlinks are strictly rejected', async () => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  // 1. Nested data link (including updateStatus cleanup) stays strictly off limits on all platforms
+  const s1 = sandbox();
+  try {
+    if (process.platform === 'win32') relocateGemini(s1);
+    const external = join(s1.root, 'external');
+    const stateFile = join(external, 'plugin_data', 'agy-powertools', 'update-state.json');
+    atomicJson(stateFile, { status: 'completed', version: older.version });
+    symlinkSync(external, join(s1.paths.root, 'antigravity'), linkType);
+    assert.equal(updateStatus(s1.home, older.version).status, 'idle');
+    assert.equal(existsSync(stateFile), true, 'updateStatus must not unlink through a nested symlink');
+    assert.throws(() => updateState(s1.home, { status: 'preparing' }), /符号链接/);
+    await assert.rejects(() => startUpdate({ home: s1.home }), /符号链接/);
+    await assert.rejects(() => installPlugin({ bundle: older, home: s1.home, stop }), /符号链接/);
+    await assert.rejects(() => uninstallPlugin({ home: s1.home, stop }), /符号链接/);
+    assert.deepEqual(readdirSync(join(external, 'plugin_data', 'agy-powertools')), ['update-state.json']);
+  } finally {
+    s1.clean();
+  }
+
+  // 2. update worker rejects a linked ancestor before cleaning up its job
+  const s2 = sandbox();
+  try {
+    const external = join(s2.root, 'external');
+    const job = join(s2.paths.data, 'jobs', 'example');
+    mkdirSync(join(external, 'plugin_data', 'agy-powertools', 'jobs', 'example'), { recursive: true });
+    symlinkSync(external, join(s2.paths.root, 'antigravity'), linkType);
+    await assert.rejects(() => runUpdateJob({ format: 1, home: s2.home, version: newer.version, asset: { name: 'bundle' }, job }), /符号链接/);
+    assert.equal(existsSync(job), true);
+  } finally {
+    s2.clean();
+  }
+
+  // 3. Symlinked home directory is rejected by maintenancePaths / installPlugin
+  const s3 = sandbox();
+  try {
+    const linkedHome = join(s3.root, 'linked-home');
+    symlinkSync(s3.home, linkedHome, linkType);
+    assert.throws(() => maintenancePaths(linkedHome), /符号链接/);
+    await assert.rejects(() => installPlugin({ bundle: older, home: linkedHome, stop }), /符号链接/);
+  } finally {
+    s3.clean();
+  }
+
+  // 4. Direct assertOwnedPath allowRootLink checks (dangling, volume-root, inner link, strict default)
+  const root = mkdtempSync(join(tmpdir(), 'agy-owned-link-'));
+  try {
+    const targetGemini = join(root, 'target-gemini');
+    mkdirSync(join(targetGemini, 'config', 'plugins', 'agy-powertools'), { recursive: true });
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    const paths = installationPaths(home);
+    symlinkSync(targetGemini, paths.root, linkType);
+    assert.throws(() => assertOwnedPath(paths.root, paths.installed), /符号链接/);
     const innerExternal = join(root, 'inner-external');
     mkdirSync(innerExternal, { recursive: true });
-    const jobsDir = join(paths.data, 'jobs');
-    if (existsSync(jobsDir)) rmSync(jobsDir, { recursive: true, force: true });
-    symlinkSync(innerExternal, jobsDir, linkType);
-    try {
-      await assert.rejects(() => runUpdateJob({ ...plan, job: join(jobsDir, 'escape-job') }, { fetcher: async () => new Response(bytes), verify: async () => {} }), /符号链接/);
-    } finally {
-      unlinkSync(jobsDir);
-    }
     const innerLink = join(paths.installed, 'evil-link');
     symlinkSync(innerExternal, innerLink, linkType);
     assert.throws(() => assertOwnedPath(paths.root, join(innerLink, 'file.txt'), { allowRootLink: true }), /符号链接/);
-    await assert.rejects(() => installPlugin({ bundle: original, home, stop }), /符号链接/);
     unlinkSync(innerLink);
 
-    // Strict default (allowRootLink: false) still rejects root symlink
-    assert.throws(() => assertOwnedPath(paths.root, paths.installed), /符号链接/);
-
-    // 4. Uninstall through .gemini junction/symlink succeeds and leaves the junction intact
-    const removed = await uninstallPlugin({ home, purge: true, stop });
-    assert.equal(removed.removed, true);
-    assert.equal(existsSync(paths.installed), false);
-    assert.equal(existsSync(paths.data), false);
-    assert.equal(lstatSync(paths.root).isSymbolicLink(), true);
-    assert.deepEqual(JSON.parse(readFileSync(paths.config, 'utf8')).plugins.other, { enabled: true });
-
-    // 5. Symlink/junction at paths.installed itself is rejected even with .gemini as a junction/symlink
-    mkdirSync(join(targetGemini, 'config', 'plugins'), { recursive: true });
-    symlinkSync(innerExternal, paths.installed, linkType);
-    await assert.rejects(() => installPlugin({ bundle: original, home, stop }), /符号链接/);
-    assert.deepEqual(readdirSync(innerExternal), []);
-    unlinkSync(paths.installed);
-
-    // 6. Dangling .gemini link is rejected
     const danglingHome = join(root, 'dangling-home');
     mkdirSync(danglingHome, { recursive: true });
     const danglingPaths = installationPaths(danglingHome);
-    const missingTarget = join(root, 'does-not-exist');
-    symlinkSync(missingTarget, danglingPaths.root, linkType);
+    symlinkSync(join(root, 'does-not-exist'), danglingPaths.root, linkType);
     assert.throws(() => assertOwnedPath(danglingPaths.root, danglingPaths.installed, { allowRootLink: true }), /符号链接/);
-    await assert.rejects(() => installPlugin({ bundle: original, home: danglingHome, stop }), /符号链接/);
     unlinkSync(danglingPaths.root);
 
-    // 7. .gemini pointing to filesystem root is rejected
     const fsRootHome = join(root, 'fsroot-home');
     mkdirSync(fsRootHome, { recursive: true });
     const fsRootPaths = installationPaths(fsRootHome);
@@ -331,20 +400,60 @@ test('Issue #96: top-level .gemini symlink/junction supports install, in-app upd
     symlinkSync(fsRoot, fsRootPaths.root, linkType);
     try {
       assert.throws(() => assertOwnedPath(fsRootPaths.root, fsRootPaths.installed, { allowRootLink: true }), /根目录/);
+      assert.throws(() => maintenancePaths(fsRootHome, { allowRootLink: true }), /根目录/);
     } finally {
       unlinkSync(fsRootPaths.root);
     }
+    unlinkSync(paths.root);
   } finally {
-    try { unlinkSync(paths.root); } catch {}
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('Issue #93: sidecar.json and update-manager omit NODE_USE_ENV_PROXY=1 and pricing store supports proxy-aware injectable fetcher', async () => {
+test('a POSIX .gemini symlink is still rejected', { skip: process.platform === 'win32' }, async () => {
+  const s = sandbox();
+  try {
+    relocateGemini(s);
+    await assert.rejects(() => installPlugin({ bundle: older, home: s.home, stop }), /符号链接/);
+    await assert.rejects(() => uninstallPlugin({ home: s.home, stop }), /符号链接/);
+    assert.throws(() => updateState(s.home, { status: 'preparing' }), /符号链接/);
+    assert.equal(updateStatus(s.home).status, 'idle');
+  } finally {
+    s.clean();
+  }
+});
+
+test('Issue #93 & PR #105: sidecar.json and update-manager explicitly disable NODE_USE_ENV_PROXY=0 so SOCKS5h proxies never crash bootstrap, and pricing store supports proxy-aware injectable fetcher', async () => {
   const sidecarCfg = JSON.parse(readFileSync(resolve('sidecars/inspector/sidecar.json'), 'utf8'));
-  assert.equal(sidecarCfg.env?.NODE_USE_ENV_PROXY, undefined);
+  assert.equal(sidecarCfg.env?.NODE_USE_ENV_PROXY, '0');
   const umSrc = readFileSync(resolve('lib/update-manager.mjs'), 'utf8');
   assert.equal(/NODE_USE_ENV_PROXY\s*:\s*['"]1['"]/.test(umSrc), false);
+  assert.match(umSrc, /NODE_USE_ENV_PROXY\s*:\s*['"]0['"]/);
+
+  // Verify manifest env overrides an inherited NODE_USE_ENV_PROXY=1 + socks5h:// proxy cleanly
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/proxy|node_options/i.test(key)));
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createServer } from 'node:http';
+    const server = createServer((_req, res) => res.end('local-cdp'));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const response = await fetch('http://127.0.0.1:' + server.address().port + '/json/list');
+      console.log(await response.text());
+    } finally { server.close(); }
+  `], {
+    env: {
+      ...cleanEnv,
+      NODE_USE_ENV_PROXY: '1',
+      HTTP_PROXY: 'socks5h://127.0.0.1:1',
+      HTTPS_PROXY: 'socks5h://127.0.0.1:1',
+      ...sidecarCfg.env
+    },
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true
+  });
+  assert.equal(probe.status, 0, probe.error?.message || probe.stderr);
+  assert.equal(probe.stdout.trim(), 'local-cdp');
 
   const dir = mkdtempSync(join(tmpdir(), 'agy-pricing-fetch-'));
   try {
@@ -374,5 +483,168 @@ test('Issue #93: sidecar.json and update-manager omit NODE_USE_ENV_PROXY=1 and p
     assert.equal(neon.output, 16);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #124: startUpdate attaches VERSION_CHANGED + latestRelease on mismatch and native-host refreshes update-check.json', async () => {
+  const s = sandbox();
+  const fetchBefore = globalThis.fetch;
+  let hostStop;
+  try {
+    const latestVer = '9.99.2';
+    const latestAssetName = releaseName(latestVer);
+    const digest = 'a'.repeat(64);
+    const newerFetcher = async () => new Response(JSON.stringify({
+      tag_name: 'v' + latestVer,
+      body: 'Release notes for ' + latestVer,
+      assets: [{ name: latestAssetName, state: 'uploaded', digest: 'sha256:' + digest }]
+    }));
+
+    // 1. Newer release available than expectedVersion -> throws VERSION_CHANGED with latestRelease
+    await assert.rejects(
+      () => startUpdate({
+        home: s.home,
+        currentVersion: '2.16.0',
+        expectedVersion: '9.99.1',
+        project: { githubUrl: 'https://github.com/test/project' },
+        fetcher: newerFetcher
+      }),
+      err => {
+        assert.equal(err.code, 'VERSION_CHANGED');
+        assert.match(err.message, /版本信息已变化/);
+        assert.equal(err.latestRelease?.status, 'available');
+        assert.equal(err.latestRelease?.version, latestVer);
+        assert.equal(err.latestRelease?.canInstall, true);
+        return true;
+      }
+    );
+
+    // 2. Release is already current while caller expected an older/stale version -> throws VERSION_CHANGED with latestRelease
+    const currentFetcher = async () => new Response(JSON.stringify({
+      tag_name: 'v2.16.0',
+      body: 'Already current',
+      assets: []
+    }));
+    await assert.rejects(
+      () => startUpdate({
+        home: s.home,
+        currentVersion: '2.16.0',
+        expectedVersion: '2.17.0',
+        project: { githubUrl: 'https://github.com/test/project' },
+        fetcher: currentFetcher
+      }),
+      err => {
+        assert.equal(err.code, 'VERSION_CHANGED');
+        assert.equal(err.message, '当前已是最新版本');
+        assert.equal(err.latestRelease?.status, 'current');
+        assert.equal(err.latestRelease?.version, '2.16.0');
+        return true;
+      }
+    );
+
+    // 3. native-host update.install catches VERSION_CHANGED, persists fresh release in update-check.json, and returns structured payload
+    const portFile = join(s.root, 'port');
+    const origin = 'https://127.0.0.1:5129';
+    mkdirSync(s.paths.data, { recursive: true });
+    writeFileSync(portFile, '12349\n');
+    writeFileSync(join(s.paths.data, 'settings.json'), JSON.stringify({ enabled: true }));
+    writeFileSync(join(s.paths.data, 'update-check.json'), JSON.stringify({
+      checkedAtMs: Date.now() - 1000,
+      lastClientVersion: '1.0.0',
+      dismissedVersion: '',
+      latest: { status: 'available', version: '9.99.1', releaseUrl: '', notes: 'stale', canInstall: true }
+    }));
+    globalThis.fetch = async () => ({
+      json: async () => [{ id: 'w1', type: 'page', title: 'Antigravity', url: origin + '/c/a', webSocketDebuggerUrl: 'ws://127.0.0.1:12349/devtools/page/a' }]
+    });
+
+    let receiveEvent, lastReply;
+    hostStop = startNativeIntegration({
+      portFile,
+      dataDir: s.paths.data,
+      home: s.home,
+      parseSessionData: () => ({}),
+      onStatus: () => {},
+      discover: async () => [],
+      installUpdate: opts => startUpdate({
+        ...opts,
+        project: { githubUrl: 'https://github.com/test/project' },
+        fetcher: newerFetcher
+      }),
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent(cb) { receiveEvent = cb; },
+        async send(method, params) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+          if (params?.expression?.startsWith('globalThis.__agyPowertoolsReceive?.(')) {
+            vm.runInNewContext(params.expression, { __agyPowertoolsReceive: (_id, data) => { lastReply = JSON.parse(JSON.stringify(data)); } });
+          }
+          return { result: { value: false } };
+        }
+      })
+    });
+
+    await hostStop.ready;
+    await receiveEvent({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin, auxData: { isDefault: true, frameId: 'frame' } } } });
+    await receiveEvent({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agyPowertoolsHost',
+        executionContextId: 1,
+        payload: JSON.stringify({ id: 7, method: 'update.install', version: '9.99.1', clientVersion: '2.35.0' })
+      }
+    });
+
+    assert.equal(lastReply?.ok, false);
+    assert.equal(lastReply?.status, 'failed');
+    assert.equal(lastReply?.code, 'VERSION_CHANGED');
+    assert.equal(lastReply?.latest?.version, latestVer);
+    assert.equal(lastReply?.latest?.status, 'available');
+    assert.match(lastReply?.error || '', /版本信息已变化/);
+
+    const persistedCheck = JSON.parse(readFileSync(join(s.paths.data, 'update-check.json'), 'utf8'));
+    assert.equal(persistedCheck.latest?.version, latestVer);
+    assert.equal(persistedCheck.latest?.status, 'available');
+    assert.equal(persistedCheck.lastClientVersion, '2.35.0');
+  } finally {
+    await hostStop?.();
+    globalThis.fetch = fetchBefore;
+    s.clean();
+  }
+});
+
+test('startUpdate reports RATE_LIMITED explicitly and succeeds via web fallback when api.github.com returns 403', async () => {
+  const s = sandbox();
+  try {
+    await assert.rejects(
+      () => startUpdate({
+        home: s.home, currentVersion: older.version, expectedVersion: newer.version,
+        project: { githubUrl: 'https://github.com/test/project' },
+        fetcher: async () => new Response('', { status: 403 })
+      }),
+      err => { assert.equal(err.code, 'RATE_LIMITED'); assert.match(err.message, /检查次数过多/); return true; }
+    );
+
+    const bytes = encodePackage(newer), digest = sha256(bytes), pkg = releaseName(newer.version);
+    await installPlugin({ home: s.home, bundle: older, stop });
+    let capturedPlan = null;
+    const started = await startUpdate({
+      home: s.home, currentVersion: older.version, expectedVersion: newer.version,
+      project: { githubUrl: 'https://github.com/test/project' },
+      fetcher: async (url, init = {}) => {
+        if (url.startsWith('https://api.github.com/')) return new Response('', { status: 403 });
+        if (url.endsWith('/releases/latest') && init.method === 'HEAD') return new Response(null, { status: 302, headers: { location: `https://github.com/test/project/releases/tag/v${newer.version}` } });
+        if (url.endsWith('.sha256')) return new Response(`${digest}  ${pkg}\n`, { status: 200 });
+        if (url.endsWith(pkg) && init.method === 'HEAD') return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/pkg' } });
+        throw new Error('Unexpected URL: ' + url);
+      },
+      launch: async (_script, planPath) => { capturedPlan = JSON.parse(readFileSync(planPath, 'utf8')); return process.pid; }
+    });
+    assert.equal(started.status, 'preparing');
+    assert.equal(started.version, newer.version);
+    assert.equal(capturedPlan?.asset?.sha256, digest);
+  } finally {
+    s.clean();
   }
 });

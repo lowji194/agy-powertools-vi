@@ -5,10 +5,12 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve, win32 } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { dirname, isAbsolute, join, parse as parsePath, relative, resolve, win32 } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -17,6 +19,7 @@ const JOB_TTL_MS = 60_000;
 const TARGET_BASENAME_RE = /^antigravity\.exe$/i;
 const ALLOWED_ARG_PATTERNS = [
   /^--remote-debugging-port=0$/,
+  /^--wsl-distro=[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,62}[A-Za-z0-9._-])?$/,
   /^--proxy-server=(?:https?|socks5):\/\/[^\x00-\x1f\x7f\s'"`\\;$|&<>]{1,256}$/,
   /^--proxy-bypass-list=[^\x00-\x1f\x7f'"`\\$|&<>]{1,512}$/
 ];
@@ -37,7 +40,12 @@ const NO_PROXY_VALUE_RE = /^[^\x00-\x1f\x7f'"`\\$|&<>]{0,512}$/;
 const PROXY_SPEC_VALUE_RE = /^[^\x00-\x1f\x7f'"`\\$&<>]{1,768}$/;
 const SAFE_EMAIL_RE = /^[^\s@"'`\\;|$<>]{1,120}@[^\s@"'`\\;|$<>]{1,120}\.[^\s@"'`\\;|$<>]{1,63}$/;
 const SAFE_ACCOUNT_ID_RE = /^[a-z0-9_-]{1,64}$/i;
+const SAFE_SHORT_HASH_RE = /^[0-9a-f]{12}$/i;
+const SAFE_SWITCH_ID_RE = /^[0-9a-f-]{36}$/i;
+const ALLOWED_CRED_SWITCH_KEYS = new Set(['accountId', 'expectedEmail', 'expectedHash', 'switchId']);
 const CLEAR_SCOPE_BASENAME_RE = /^credential-user-scope$/i;
+const CREDENTIAL_WRITER_IMAGE_RE = /^(?:antigravity|language_server(?:[\w.-]*)?|agy)\.exe$/i;
+const LANGUAGE_SERVER_IMAGE_RE = /^language_server(?:[\w.-]*)?\.exe$/i;
 const SCRUB_ENV_EXACT = new Set([
   'ELECTRON_RUN_AS_NODE',
   'NODE_OPTIONS',
@@ -57,6 +65,29 @@ function sleep(ms) {
   return new Promise(resolvePromise => setTimeout(resolvePromise, Math.max(0, ms)));
 }
 
+function samePath(a, b) {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+function isLocalAbsolutePath(p) {
+  return typeof p === 'string' && p.length > 0 && p.length <= 512 && isAbsolute(p) &&
+    !/^[\\/]{2}|[\x00-\x1f\x7f]/.test(p) &&
+    (process.platform !== 'win32' || /^[A-Za-z]:[\\/]/.test(p)) &&
+    !p.split(/[\\/]/).includes('..');
+}
+
+export function verifiedSwitchProfileDir(dirPath) {
+  if (isLocalAbsolutePath(dirPath)) {
+    try {
+      const dir = realpathSync.native(dirPath);
+      if (isLocalAbsolutePath(dir) && dir !== parsePath(dir).root && statSync(dir).isDirectory()) return dir;
+    } catch {}
+  }
+  throw new Error('无法确认账号切换的用户数据目录');
+}
+
 function isInsideDir(baseDir, candidatePath) {
   if (!baseDir || !candidatePath || typeof candidatePath !== 'string') return false;
   if (/[\x00-\x1f\x7f]/.test(candidatePath)) return false;
@@ -70,15 +101,38 @@ function isInsideDir(baseDir, candidatePath) {
   return segments.every(seg => seg && seg !== '.' && seg !== '..');
 }
 
-function atomicWriteJson(filePath, value) {
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function atomicWriteStandalone(filePath, content, opts = {}) {
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  let renamed = false;
   try {
-    writeFileSync(tmpPath, JSON.stringify(value) + '\n', { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmpPath, filePath);
+    writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx', ...opts });
+    const maxAttempts = process.platform === 'win32' ? 4 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        renameSync(tmpPath, filePath);
+        renamed = true;
+        break;
+      } catch (err) {
+        if (attempt < maxAttempts && RETRYABLE_RENAME_CODES.has(err?.code)) {
+          try { Atomics.wait(SLEEP_BUFFER, 0, 0, 15 * attempt); } catch {}
+          continue;
+        }
+        throw err;
+      }
+    }
   } finally {
-    try { if (existsSync(tmpPath)) unlinkSync(tmpPath); } catch {}
+    if (!renamed) {
+      try { unlinkSync(tmpPath); } catch {}
+    }
   }
+}
+
+function atomicWriteJson(filePath, value) {
+  atomicWriteStandalone(filePath, JSON.stringify(value) + '\n', { mode: 0o600 });
 }
 
 function formatTimestamp(date = new Date()) {
@@ -142,6 +196,9 @@ export function validateRelaunchJob(
       }
     }
   }
+  if (job.wslMode !== undefined && typeof job.wslMode !== 'boolean') {
+    return { valid: false, reason: 'invalid-wsl-mode' };
+  }
   if (typeof job.ackPath !== 'string' || !job.ackPath.trim()) {
     return { valid: false, reason: 'invalid-ack-path' };
   }
@@ -174,7 +231,7 @@ export function validateRelaunchJob(
       return { valid: false, reason: 'invalid-credential-switch' };
     }
     for (const key of Object.keys(cs)) {
-      if (key !== 'accountId' && key !== 'expectedEmail') {
+      if (!ALLOWED_CRED_SWITCH_KEYS.has(key)) {
         return { valid: false, reason: 'invalid-credential-switch' };
       }
     }
@@ -183,6 +240,26 @@ export function validateRelaunchJob(
     }
     if (typeof cs.expectedEmail !== 'string' || !SAFE_EMAIL_RE.test(cs.expectedEmail.trim())) {
       return { valid: false, reason: 'invalid-credential-switch-email' };
+    }
+    if (cs.expectedHash !== undefined && (typeof cs.expectedHash !== 'string' || !SAFE_SHORT_HASH_RE.test(cs.expectedHash))) {
+      return { valid: false, reason: 'invalid-credential-switch' };
+    }
+    if (cs.switchId !== undefined && (typeof cs.switchId !== 'string' || !SAFE_SWITCH_ID_RE.test(cs.switchId))) {
+      return { valid: false, reason: 'invalid-credential-switch' };
+    }
+    if (cs.switchId !== undefined && !isLocalAbsolutePath(job.profileDir)) {
+      return { valid: false, reason: 'invalid-switch-profile' };
+    }
+  }
+  if (job.profileDir !== undefined && job.profileDir !== null && job.profileDir !== '') {
+    if (!isLocalAbsolutePath(job.profileDir) || resolve(job.profileDir) === parsePath(resolve(job.profileDir)).root) {
+      return { valid: false, reason: 'invalid-switch-profile' };
+    }
+    if (job.onboardingSync?.appStoragePath && !samePath(job.onboardingSync.appStoragePath, join(job.profileDir, 'app_storage.json'))) {
+      return { valid: false, reason: 'invalid-switch-profile' };
+    }
+    if (job.clearScopePath && !samePath(job.clearScopePath, join(job.profileDir, 'credential-user-scope'))) {
+      return { valid: false, reason: 'invalid-switch-profile' };
     }
   }
   if (job.clearScopePath !== undefined && job.clearScopePath !== null && job.clearScopePath !== '') {
@@ -218,14 +295,130 @@ export function parseTasklistPids(stdout, { excludePids = new Set(), imageNames 
   return pids;
 }
 
+// Strict unfiltered CSV parser: any error, localized diagnostic, empty output,
+// or truncated row fails closed instead of looking like "0 running processes".
+export function parseCredentialWriterEntries(stdout, excludeOrSelfPid = new Set()) {
+  const text = String(stdout || '').trim();
+  if (!text) throw new Error('process-list-unavailable');
+  let excludePids;
+  let pattern = CREDENTIAL_WRITER_IMAGE_RE;
+  if (typeof excludeOrSelfPid === 'number') {
+    excludePids = new Set([excludeOrSelfPid]);
+  } else if (excludeOrSelfPid instanceof Set) {
+    excludePids = excludeOrSelfPid;
+  } else if (excludeOrSelfPid && typeof excludeOrSelfPid === 'object') {
+    excludePids = excludeOrSelfPid.excludePids instanceof Set
+      ? excludeOrSelfPid.excludePids
+      : new Set(excludeOrSelfPid.excludePids || []);
+    if (excludeOrSelfPid.pattern instanceof RegExp) pattern = excludeOrSelfPid.pattern;
+  } else {
+    excludePids = new Set();
+  }
+  const pids = [];
+  const seen = new Set();
+  const imageNames = [];
+  const pidsByImage = new Map();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const match = /^"([^"]+)","(\d+)","[^"]*","\d+","[^"]*"$/.exec(line);
+    if (!match) throw new Error('process-list-unavailable');
+    const imageName = match[1];
+    const pid = Number(match[2]);
+    if (!Number.isInteger(pid) || pid < 0) throw new Error('process-list-unavailable');
+    if (pid === 0) {
+      if (pattern.test(imageName)) throw new Error('process-list-unavailable');
+      continue;
+    }
+    if (pattern.test(imageName) && !excludePids.has(pid) && !seen.has(pid)) {
+      seen.add(pid);
+      pids.push(pid);
+      const lowerKey = imageName.toLowerCase();
+      let bucket = pidsByImage.get(lowerKey);
+      if (!bucket) {
+        bucket = { imageName, pids: [] };
+        pidsByImage.set(lowerKey, bucket);
+        imageNames.push(imageName);
+      }
+      bucket.pids.push(pid);
+    }
+  }
+  return { pids, imageNames, pidsByImage };
+}
+
+export function parseCredentialWriterPids(stdout, excludeOrSelfPid = new Set()) {
+  return parseCredentialWriterEntries(stdout, excludeOrSelfPid).pids;
+}
+
+function updateWslEnvForProxy(env, job, { hasPluginProxySpec = false, clearedGodebug = false } = {}) {
+  if (!job?.wslMode) return;
+  const wslEnvKeys = Object.keys(env).filter(k => k.toUpperCase() === 'WSLENV');
+  const wslEnvKey = wslEnvKeys[0] || 'WSLENV';
+  const rawExisting = wslEnvKeys.map(k => String(env[k] || '')).filter(Boolean).join(':');
+  for (const extraKey of wslEnvKeys.slice(1)) delete env[extraKey];
+
+  const entries = [];
+  const seenNames = new Set();
+  for (const rawEntry of rawExisting.split(':')) {
+    const trimmed = rawEntry.trim();
+    if (!trimmed) continue;
+    const varName = trimmed.split('/')[0];
+    if (!varName || seenNames.has(varName)) continue;
+    seenNames.add(varName);
+    entries.push(trimmed);
+  }
+
+  let nextEntries = entries;
+  if (job.proxyEnabled) {
+    if (!job.forceHttp1 && clearedGodebug) {
+      nextEntries = nextEntries.filter(entry => entry.split('/')[0].toUpperCase() !== 'GODEBUG');
+    }
+    const presentNames = new Set(nextEntries.map(entry => entry.split('/')[0]));
+    if (job.proxyEnv && typeof job.proxyEnv === 'object') {
+      for (const [key, value] of Object.entries(job.proxyEnv)) {
+        if (typeof value !== 'string') continue;
+        if (!ALLOWED_PROXY_ENV_KEYS.has(key)) continue;
+        if (key === 'GODEBUG' && !job.forceHttp1) continue;
+        if (!presentNames.has(key)) {
+          presentNames.add(key);
+          nextEntries.push(`${key}/u`);
+        }
+      }
+    }
+  } else {
+    const hasRemainingUserGodebug = Object.keys(env).some(
+      k => k.toUpperCase() === 'GODEBUG' && Boolean(env[k])
+    );
+    nextEntries = nextEntries.filter(entry => {
+      const upper = entry.split('/')[0].toUpperCase();
+      if (upper === 'AGY_POWERTOOLS_PROXY_SPEC') return false;
+      if (hasPluginProxySpec) {
+        if (CLEAR_PROXY_ENV_UPPER.has(upper)) return false;
+        if (upper === 'GODEBUG' && !hasRemainingUserGodebug) return false;
+      }
+      return true;
+    });
+  }
+
+  if (nextEntries.length) {
+    env[wslEnvKey] = nextEntries.join(':');
+  } else if (wslEnvKeys.length) {
+    delete env[wslEnvKey];
+  }
+}
+
 export function buildCleanTargetEnv(baseEnv, job) {
   const env = { ...(baseEnv || {}) };
   for (const key of Object.keys(env)) {
     const upper = key.toUpperCase();
-    if (SCRUB_ENV_EXACT.has(upper) || upper.startsWith('ANTIGRAVITY_SIDECAR_')) {
+    if (SCRUB_ENV_EXACT.has(upper) || upper.startsWith('ANTIGRAVITY_SIDECAR_') || (job?.profileDir && upper === 'ANTIGRAVITY_USER_DATA_DIR')) {
       delete env[key];
     }
   }
+  if (job?.profileDir) {
+    env.ANTIGRAVITY_USER_DATA_DIR = job.profileDir;
+  }
+  let hasPluginProxySpec = false;
+  let clearedGodebug = false;
   if (job?.proxyEnabled) {
     if (job.proxyEnv && typeof job.proxyEnv === 'object') {
       for (const [key, value] of Object.entries(job.proxyEnv)) {
@@ -236,11 +429,12 @@ export function buildCleanTargetEnv(baseEnv, job) {
       for (const key of Object.keys(env)) {
         if (key.toUpperCase() === 'GODEBUG' && env[key] === 'http2client=0') {
           delete env[key];
+          clearedGodebug = true;
         }
       }
     }
   } else {
-    const hasPluginProxySpec = Object.keys(env).some(
+    hasPluginProxySpec = Object.keys(env).some(
       key => key.toUpperCase() === 'AGY_POWERTOOLS_PROXY_SPEC' && Boolean(env[key])
     );
     if (hasPluginProxySpec) {
@@ -252,6 +446,7 @@ export function buildCleanTargetEnv(baseEnv, job) {
       }
     }
   }
+  updateWslEnvForProxy(env, job, { hasPluginProxySpec, clearedGodebug });
   return env;
 }
 
@@ -282,12 +477,71 @@ export function listWindowsImagePids(imageName, { excludePids = new Set(), env =
   return parseTasklistPids(res.stdout, { excludePids, imageNames: [imageName.toLowerCase()] });
 }
 
+export function listWindowsCredentialWriters({
+  excludePids = new Set(),
+  env = process.env,
+  runCommand = spawnSync,
+  pattern = CREDENTIAL_WRITER_IMAGE_RE
+} = {}) {
+  const excludeSet = excludePids instanceof Set ? excludePids : new Set(excludePids || []);
+  const execTasklist = args => runCommand('tasklist.exe', args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+    timeout: 8000
+  });
+  // Step A: Unfiltered CSV query first (fast; never run USERNAME-only filter without IMAGENAME)
+  const res = execTasklist(['/FO', 'CSV', '/NH']);
+  if (!res || res.error || res.status !== 0) throw new Error('process-list-unavailable');
+
+  // Step B: Strict 5-column CSV parse (skips non-matching PID 0 like System Idle Process)
+  const { pids: unfilteredPids, imageNames, pidsByImage } = parseCredentialWriterEntries(res.stdout, {
+    excludePids: excludeSet,
+    pattern
+  });
+
+  // Step C: Fast path when no candidate writers are running
+  if (unfilteredPids.length === 0) return [];
+
+  // Step D: Narrow per matched imageName using both IMAGENAME and USERNAME filters
+  const rawUser = typeof env?.USERNAME === 'string' ? env.USERNAME.trim() : '';
+  const safeUser = SAFE_WINDOWS_USERNAME_RE.test(rawUser) ? rawUser : '';
+  if (!safeUser) return unfilteredPids;
+
+  const narrowed = [];
+  const seen = new Set();
+  for (const imgName of imageNames) {
+    const lowerImg = imgName.toLowerCase();
+    const fallbackPids = pidsByImage.get(lowerImg)?.pids || [];
+    const filtered = execTasklist(['/FI', `IMAGENAME eq ${imgName}`, '/FI', `USERNAME eq ${safeUser}`, '/FO', 'CSV', '/NH']);
+    const out = String(filtered?.stdout || '').trim();
+    const matchedPids = (!filtered || filtered.error || filtered.status !== 0 || !out)
+      ? fallbackPids
+      : parseTasklistPids(out, { excludePids: excludeSet, imageNames: [lowerImg] });
+    for (const pid of matchedPids) {
+      if (!seen.has(pid)) {
+        seen.add(pid);
+        narrowed.push(pid);
+      }
+    }
+  }
+  return narrowed;
+}
+
 function defaultListAntigravityPids(excludePids, env = process.env) {
   return listWindowsImagePids('Antigravity.exe', { excludePids, env });
 }
 
 function defaultListLanguageServerPids(excludePids, env = process.env) {
-  return listWindowsImagePids('language_server.exe', { excludePids, env });
+  try {
+    return listWindowsCredentialWriters({ excludePids, env, pattern: LANGUAGE_SERVER_IMAGE_RE });
+  } catch {
+    return listWindowsImagePids('language_server.exe', { excludePids, env });
+  }
+}
+
+function defaultListWriterPids(excludePids, env = process.env) {
+  return listWindowsCredentialWriters({ excludePids, env, pattern: CREDENTIAL_WRITER_IMAGE_RE });
 }
 
 function defaultGracefulClosePids(pids) {
@@ -345,6 +599,10 @@ export async function runRelaunchJob(jobPath, deps = {}) {
   const listTargetPids = deps.listTargetPids || (() => defaultListAntigravityPids(excludePids, baseEnv));
   const listLanguageServerPids = deps.listLanguageServerPids
     || (deps.listTargetPids ? (() => []) : (() => defaultListLanguageServerPids(excludePids, baseEnv)));
+  const listWriterPids = deps.listWriterPids
+    || ((deps.listTargetPids || deps.listLanguageServerPids)
+      ? null
+      : (() => defaultListWriterPids(excludePids, baseEnv)));
   const gracefulClosePid = deps.gracefulClosePid || defaultGracefulClosePid;
   const forceKillPid = deps.forceKillPid || defaultForceKillPid;
   const spawnProcess = deps.spawnProcess || spawn;
@@ -352,10 +610,12 @@ export async function runRelaunchJob(jobPath, deps = {}) {
   const settleMs = deps.settleMs ?? 350;
   const gracefulTimeoutMs = deps.gracefulTimeoutMs ?? 3000;
   const forceTimeoutMs = deps.forceTimeoutMs ?? 6000;
+  const writerTimeoutMs = deps.writerTimeoutMs ?? 5000;
   const postExitSettleMs = deps.postExitSettleMs ?? 450;
   const verifyDelayMs = deps.verifyDelayMs ?? 1200;
   const pollMs = deps.pollMs ?? 250;
   const leadingArgsForTest = Array.isArray(deps.leadingArgsForTest) ? deps.leadingArgsForTest : [];
+  const sw = job.credentialSwitch || null;
 
   const appendLog = message => {
     if (!job.logPath) return;
@@ -365,23 +625,68 @@ export async function runRelaunchJob(jobPath, deps = {}) {
     } catch {}
   };
 
-  const finishFailed = reason => {
+  const cleanupOwnJobFile = () => {
+    try {
+      if (existsSync(jobPath) && JSON.parse(readFileSync(jobPath, 'utf8')).nonce === job.nonce) {
+        unlinkSync(jobPath);
+      }
+    } catch {}
+  };
+
+  const finishFailed = (reason, { preClose = false } = {}) => {
     try {
       atomicWriteJson(job.ackPath, {
         nonce: job.nonce,
         pid: process.pid,
         childPid: null,
-        state: 'launched',
+        state: preClose ? 'failed' : 'launched',
         ok: false,
+        ...(sw?.switchId ? { failedSwitchId: sw.switchId } : {}),
         reason,
         at: Date.now()
       });
     } catch {}
-    try {
-      if (existsSync(jobPath)) unlinkSync(jobPath);
-    } catch {}
+    cleanupOwnJobFile();
     return { ok: false, childPid: null, verified: false, reason };
   };
+
+  const stillRequested = () => {
+    if (!sw?.switchId) return true;
+    const state = JSON.parse(readFileSync(join(dirname(jobPath), 'accounts.json'), 'utf8'));
+    const target = state.accounts?.find(a => a.id === sw.accountId);
+    if (!target || target.disabled || target.quarantined) return false;
+    if (state.pendingSwitch?.switchId !== sw.switchId || state.pendingSwitch?.targetId !== sw.accountId) return false;
+    if (job.profileDir && state.pendingSwitch.profileDir && !samePath(state.pendingSwitch.profileDir, job.profileDir)) return false;
+    if (String(target.email || '').trim().toLowerCase() !== sw.expectedEmail.trim().toLowerCase()) return false;
+    if (sw.expectedHash && target.credHash && target.credHash.toUpperCase() !== sw.expectedHash.toUpperCase()) return false;
+    return true;
+  };
+
+  const verifiedProfile = () => {
+    if (!job.profileDir) return true;
+    try {
+      return samePath(verifiedSwitchProfileDir(job.profileDir), job.profileDir);
+    } catch {
+      return false;
+    }
+  };
+
+  // Pre-close validation: fail closed BEFORE closing Antigravity if profile or intent is invalid/cancelled.
+  if (job.profileDir && !verifiedProfile()) {
+    appendLog('invalid-switch-profile');
+    return finishFailed('invalid-switch-profile', { preClose: true });
+  }
+  if (sw?.switchId) {
+    try {
+      if (!stillRequested()) {
+        appendLog('switch-cancelled');
+        return finishFailed('switch-cancelled', { preClose: true });
+      }
+    } catch {
+      appendLog('switch-cancelled');
+      return finishFailed('switch-cancelled', { preClose: true });
+    }
+  }
 
   // 1. Immediately write ACK JSON atomically so the caller confirms AV/EDR did not block launch
   try {
@@ -393,11 +698,23 @@ export async function runRelaunchJob(jobPath, deps = {}) {
     });
   } catch (err) {
     appendLog(`ack write err: ${err?.message || err}`);
+    if (sw?.switchId) return finishFailed('ack-write-failed', { preClose: true });
   }
   appendLog(`worker started pid=${process.pid} ppid=${process.ppid}`);
 
   // 2. Brief settle pause so caller reads ACK before Antigravity begins closing
   await sleep(settleMs);
+  if (sw?.switchId) {
+    try {
+      if (!stillRequested()) {
+        appendLog('switch-cancelled');
+        return finishFailed('switch-cancelled', { preClose: true });
+      }
+    } catch {
+      appendLog('switch-cancelled');
+      return finishFailed('switch-cancelled', { preClose: true });
+    }
+  }
 
   // 3-4. Find running non-self Antigravity.exe PIDs and send graceful WM_CLOSE in a single taskkill.exe call (no /F)
   const initialPids = listTargetPids().filter(pid => !excludePids.has(pid));
@@ -429,7 +746,8 @@ export async function runRelaunchJob(jobPath, deps = {}) {
     }
   }
 
-  // 5b. Terminate sibling language_server.exe instances so stale OAuth TokenSources cannot write into gemini:antigravity after exit
+  // 5b. Terminate sibling language_server*.exe instances (including language_server_windows_x64.exe)
+  // so stale OAuth TokenSources cannot write into gemini:antigravity after exit.
   const initialLsPids = listLanguageServerPids().filter(pid => !excludePids.has(pid));
   if (initialLsPids.length) {
     appendLog(`graceful close language_server pids=${initialLsPids.join(',')}`);
@@ -458,7 +776,8 @@ export async function runRelaunchJob(jobPath, deps = {}) {
   }
 
   // 5c. Only abort launching if Antigravity.exe itself survived force-kill (single-instance lock collision).
-  // If Antigravity.exe already exited and only an unrelated/elevated language_server.exe survived, never strand the IDE closed.
+  // If Antigravity.exe already exited and only an elevated language_server or CLI writer survived,
+  // skip the credential restore safely but NEVER strand the IDE closed.
   const stuckAppPids = listTargetPids().filter(pid => !excludePids.has(pid));
   const stuckLsPids = listLanguageServerPids().filter(pid => !excludePids.has(pid));
   if (stuckAppPids.length) {
@@ -469,7 +788,7 @@ export async function runRelaunchJob(jobPath, deps = {}) {
   let restoreFailReason = '';
   if (stuckLsPids.length) {
     appendLog(`warn: elevated language_server running ls=${stuckLsPids.join(',')}; Antigravity exited so launch will continue`);
-    if (job.credentialSwitch) {
+    if (sw) {
       restoreFailed = true;
       restoreFailReason = 'elevated-process-running';
       appendLog('restore err: skipped credential switch because elevated language_server is still running');
@@ -478,43 +797,103 @@ export async function runRelaunchJob(jobPath, deps = {}) {
 
   await sleep(postExitSettleMs);
 
-  // 6a. Post-exit deferred credential switch (dynamic import keeps WSL standalone worker copy self-contained)
-  if (job.credentialSwitch && !restoreFailed) {
-    let restoreRes = null;
-    try {
-      if (restoreCredential) {
-        restoreRes = await restoreCredential(job.credentialSwitch);
-      } else {
-        const { createCredentialVault } = await import('../lib/credential-vault.mjs');
-        const vault = createCredentialVault({ env: baseEnv });
-        restoreRes = vault.restoreToActive(job.credentialSwitch.accountId, {
-          expectedEmail: job.credentialSwitch.expectedEmail
-        });
+  // 5d. Fail-closed credential writer check before restore (observes Antigravity.exe, language_server*.exe, and agy.exe).
+  if (sw && !restoreFailed && listWriterPids) {
+    const writerDeadline = Date.now() + writerTimeoutMs;
+    while (true) {
+      let writerPids;
+      try {
+        writerPids = listWriterPids().filter(pid => !excludePids.has(pid));
+      } catch (err) {
+        restoreFailed = true;
+        restoreFailReason = 'process-list-unavailable';
+        appendLog(`restore err: process-list-unavailable (${err?.message || err}); continuing launch to avoid stranding IDE`);
+        break;
       }
-    } catch (err) {
-      restoreRes = { ok: false, error: err?.message || String(err) };
-    }
-    if (!restoreRes?.ok) {
-      if (restoreRes?.mismatch) {
-        appendLog(`credential switch failed reason=credential-mismatch err=${restoreRes?.error || 'unknown'}`);
-        return finishFailed('credential-mismatch');
+      if (writerPids.length === 0) break;
+      if (Date.now() >= writerDeadline) {
+        restoreFailed = true;
+        restoreFailReason = 'credential-writers-still-running';
+        appendLog(`restore err: credential writers still running pids=${writerPids.join(',')}; continuing launch to avoid stranding IDE`);
+        break;
       }
-      restoreFailed = true;
-      restoreFailReason = 'credential-switch-failed';
-      appendLog(`restore err: ${restoreRes?.error || 'unknown'}; continuing launch to avoid stranding IDE`);
-    } else {
-      appendLog(`credential switch ok accountId=${job.credentialSwitch.accountId}`);
+      await sleep(pollMs);
     }
   }
 
-  // 6b. Post-exit credential-user-scope cleanup so Electron starts with the newly restored account scope
-  if (!restoreFailed && job.clearScopePath && exists(job.clearScopePath)) {
+  // 6a. Post-exit deferred credential switch (dynamic import keeps WSL standalone worker copy self-contained)
+  if (sw && !restoreFailed) {
+    let preRestoreOk = true;
     try {
-      unlinkSync(job.clearScopePath);
+      if (!stillRequested() || !verifiedProfile()) {
+        preRestoreOk = false;
+        restoreFailed = true;
+        restoreFailReason = 'switch-cancelled';
+        appendLog('restore err: switch cancelled or profile changed before restore; continuing launch to avoid stranding IDE');
+      }
+    } catch {
+      preRestoreOk = false;
+      restoreFailed = true;
+      restoreFailReason = 'switch-cancelled';
+      appendLog('restore err: unable to confirm pending switch before restore; continuing launch to avoid stranding IDE');
+    }
+
+    if (preRestoreOk) {
+      let restoreRes = null;
+      try {
+        if (restoreCredential) {
+          restoreRes = await restoreCredential(sw);
+        } else {
+          const vault = deps.vault || (await import('../lib/credential-vault.mjs')).createCredentialVault({ env: baseEnv });
+          if (vault.backend && vault.backend !== 'win32-credman') {
+            restoreRes = { ok: false, error: 'unsupported-credential-backend' };
+          } else {
+            restoreRes = vault.restoreToActive(sw.accountId, {
+              expectedEmail: sw.expectedEmail,
+              ...(sw.expectedHash ? { expectedHash: sw.expectedHash } : {})
+            });
+          }
+        }
+      } catch (err) {
+        restoreRes = { ok: false, error: err?.message || String(err) };
+      }
+      if (!restoreRes?.ok) {
+        if (restoreRes?.mismatch) {
+          appendLog(`credential switch failed reason=credential-mismatch err=${restoreRes?.error || 'unknown'}`);
+          return finishFailed('credential-mismatch');
+        }
+        restoreFailed = true;
+        restoreFailReason = 'credential-switch-failed';
+        appendLog(`restore err: ${restoreRes?.error || 'unknown'}; continuing launch to avoid stranding IDE`);
+      } else {
+        appendLog(`credential switch ok accountId=${sw.accountId}`);
+      }
+    }
+  }
+
+  // 6b. Post-exit credential-user-scope cleanup inside pinned profileDir (or legacy clearScopePath)
+  const effectiveScopePath = job.profileDir ? join(job.profileDir, 'credential-user-scope') : job.clearScopePath;
+  if (!restoreFailed && effectiveScopePath && exists(effectiveScopePath)) {
+    try {
+      unlinkSync(effectiveScopePath);
       appendLog('cleared credential-user-scope');
     } catch (err) {
-      appendLog(`clear scope err: ${err?.message || err}`);
+      if (err?.code !== 'ENOENT') {
+        appendLog(`clear scope err: ${err?.message || err}`);
+      }
     }
+  }
+
+  if (sw && !restoreFailed && sw.switchId) {
+    try {
+      atomicWriteJson(job.ackPath, {
+        nonce: job.nonce,
+        pid: process.pid,
+        state: 'restored',
+        appliedSwitchId: sw.switchId,
+        at: Date.now()
+      });
+    } catch {}
   }
 
   // 6c. Post-exit atomic app_storage.json onboarding sync in pure Node.js
@@ -528,9 +907,7 @@ export async function runRelaunchJob(jobPath, deps = {}) {
         if (typeof job.onboardingSync.isGcpTos === 'boolean') {
           obj['agy.onboarding.lastLoginIsGcpTos'] = String(job.onboardingSync.isGcpTos);
         }
-        const tmpStorage = `${storagePath}.agy.tmp`;
-        writeFileSync(tmpStorage, JSON.stringify(obj, null, 2), 'utf8');
-        renameSync(tmpStorage, storagePath);
+        atomicWriteStandalone(storagePath, JSON.stringify(obj, null, 2));
         appendLog('synced onboarding app_storage');
       }
     } catch (err) {
@@ -538,7 +915,7 @@ export async function runRelaunchJob(jobPath, deps = {}) {
     }
   }
 
-  // 7. Build clean target env (scrubbing Electron/sidecar vars and applying/clearing proxy vars)
+  // 7. Build clean target env (scrubbing Electron/sidecar vars, preserving profileDir, and applying/clearing proxy vars)
   const targetEnv = buildCleanTargetEnv(baseEnv, job);
 
   // 8. Spawn Antigravity.exe detached with NUL stdio so Windows Terminal / ConPTY never attaches
@@ -560,7 +937,7 @@ export async function runRelaunchJob(jobPath, deps = {}) {
     spawnError = err;
   }
 
-  // 9. Verify launch, write final ACK JSON, append log, and delete ONLY relaunch-job.json
+  // 9. Verify launch, write final ACK JSON, append log, and delete ONLY our relaunch-job.json
   await sleep(verifyDelayMs);
   let verified = false;
   if (!spawnError) {
@@ -580,20 +957,22 @@ export async function runRelaunchJob(jobPath, deps = {}) {
       childPid: child?.pid || null,
       state: 'launched',
       ok: verified,
+      ...(sw?.switchId && !restoreFailed ? { appliedSwitchId: sw.switchId } : {}),
+      ...(sw?.switchId && restoreFailed ? { failedSwitchId: sw.switchId } : {}),
       ...(restoreFailed ? { restoreFailed: true, ...(restoreFailReason ? { reason: restoreFailReason } : {}) } : {}),
       at: Date.now()
     });
   } catch {}
   appendLog(`done childPid=${child?.pid || 0} verified=${verified}${restoreFailed ? ` restoreFailed=true reason=${restoreFailReason}` : ''}${spawnError ? ` err=${spawnError.message}` : ''}`);
 
-  try {
-    if (existsSync(jobPath)) unlinkSync(jobPath);
-  } catch {}
+  cleanupOwnJobFile();
 
   return {
     ok: verified,
     childPid: child?.pid || null,
     verified,
+    ...(sw?.switchId && !restoreFailed ? { appliedSwitchId: sw.switchId } : {}),
+    ...(sw?.switchId && restoreFailed ? { failedSwitchId: sw.switchId } : {}),
     ...(restoreFailed ? { restoreFailed: true, ...(restoreFailReason ? { reason: restoreFailReason } : {}) } : {})
   };
 }

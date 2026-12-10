@@ -4,16 +4,25 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
+  COMPOSER_HALO_TONES,
+  COMPOSER_INDICATOR_TONES,
   createSettingsStore,
+  CURRENCIES,
   DEFAULT_SETTINGS,
   detectSystemLanguage,
   exportSettingsPayload,
+  EXTERNAL_PERMISSIONS,
   NON_PORTABLE_SETTING_KEYS,
   sanitizeImportedSettings,
   SETTINGS_EXPORT_FORMAT,
   SETTINGS_EXPORT_SCHEMA_VERSION,
   SETTINGS_IMPORT_MAX_BYTES,
-  stripProxyUrlCredentials
+  SIDEBAR_BEAM_STYLES,
+  stripProxyUrlCredentials,
+  THINKING_DISPLAY_MODES,
+  THINKING_TRANSLATE_ENGINES,
+  THINKING_TRIGGER_MODES,
+  TOKEN_UNITS
 } from '../lib/settings.mjs';
 import { startNativeIntegration } from '../lib/native-host.mjs';
 
@@ -49,24 +58,49 @@ test('settings persist, merge safely, and reject unknown options without changin
     assert.equal(store.get().userBubbleStrength, 100);
     store.set({ userBubbleTint: false, userBubblePreset: 'accent', userBubbleColor: '#2F75C3', userBubbleStrength: 20 });
     assert.equal(store.get().overviewQuota, false);
+    assert.equal(DEFAULT_SETTINGS.pinOverview, false);
+    assert.equal(store.get().pinOverview, false);
+    store.set({ pinOverview: true });
+    assert.equal(createSettingsStore(directory).get().pinOverview, true);
+    store.set({ pinOverview: false });
+    assert.equal(store.get().pinOverview, false);
     assert.equal(store.get().titlebarQuickPanel, false);
     store.set({ titlebarQuickPanel: true });
     assert.equal(store.get().titlebarQuickPanel, true);
     store.set({ titlebarQuickPanel: false });
     assert.equal(store.get().composerQuotaHalo, false);
     assert.equal(store.get().composerQuotaHaloWindow, 'auto');
+    assert.equal(store.get().composerQuotaHaloTone, 'semantic');
+    assert.equal(store.get().composerIndicatorTone, 'semantic');
+    assert.equal(store.get().composerIndicatorCompact, false);
+    assert.equal(store.get().composerQuota, false);
+    assert.equal(store.get().composerQuotaWindow, 'auto');
+    assert.deepEqual([...COMPOSER_INDICATOR_TONES], ['semantic', 'muted']);
+    assert.deepEqual([...COMPOSER_HALO_TONES], ['semantic', 'monochrome']);
     assert.equal(store.get().composerWorkingBeam, false);
     assert.equal(store.get().composerWorkingBeamPalette, 'gemini');
-    store.set({ overviewQuota: true, composerQuotaHalo: true, composerQuotaHaloWindow: 'weekly', composerWorkingBeam: true, composerWorkingBeamPalette: 'aurora' });
+    assert.equal(store.get().composerWorkingBeamSpeed, 100);
+    store.set({ overviewQuota: true, composerQuota: true, composerQuotaWindow: 'weekly', composerIndicatorTone: 'muted', composerIndicatorCompact: true, composerQuotaHalo: true, composerQuotaHaloWindow: 'weekly', composerQuotaHaloTone: 'monochrome', composerWorkingBeam: true, composerWorkingBeamPalette: 'aurora', composerWorkingBeamSpeed: 150 });
     assert.equal(store.get().overviewQuota, true);
+    assert.equal(store.get().composerQuota, true);
+    assert.equal(store.get().composerQuotaWindow, 'weekly');
+    assert.equal(store.get().composerIndicatorTone, 'muted');
+    assert.equal(store.get().composerIndicatorCompact, true);
     assert.equal(store.get().composerQuotaHalo, true);
     assert.equal(store.get().composerQuotaHaloWindow, 'weekly');
+    assert.equal(store.get().composerQuotaHaloTone, 'monochrome');
     assert.equal(store.get().composerWorkingBeam, true);
     assert.equal(store.get().composerWorkingBeamPalette, 'aurora');
-    store.set({ composerQuotaHaloWindow: '5h', composerWorkingBeamPalette: 'quota' });
+    assert.equal(store.get().composerWorkingBeamSpeed, 150);
+    store.set({ composerQuotaWindow: '5h', composerQuotaHaloWindow: '5h', composerWorkingBeamPalette: 'quota', composerWorkingBeamSpeed: 25 });
+    assert.equal(store.get().composerQuotaWindow, '5h');
     assert.equal(store.get().composerQuotaHaloWindow, '5h');
     assert.equal(store.get().composerWorkingBeamPalette, 'quota');
-    store.set({ overviewQuota: false, composerQuotaHalo: false, composerQuotaHaloWindow: 'auto', composerWorkingBeam: false, composerWorkingBeamPalette: 'gemini' });
+    assert.equal(store.get().composerWorkingBeamSpeed, 25);
+    store.set({ composerQuotaWindow: 'both', composerWorkingBeamSpeed: 200 });
+    assert.equal(store.get().composerQuotaWindow, 'both');
+    assert.equal(store.get().composerWorkingBeamSpeed, 200);
+    store.set({ overviewQuota: false, composerQuota: false, composerQuotaWindow: 'auto', composerIndicatorTone: 'semantic', composerIndicatorCompact: false, composerQuotaHalo: false, composerQuotaHaloWindow: 'auto', composerQuotaHaloTone: 'semantic', composerWorkingBeam: false, composerWorkingBeamPalette: 'gemini', composerWorkingBeamSpeed: 100 });
     assert.equal(store.get().messageEdit, true);
     assert.equal(store.get().fileContextMenu, true);
     assert.equal(store.get().macAutoRelaunch, true);
@@ -122,16 +156,26 @@ test('settings persist, merge safely, and reject unknown options without changin
     store.set({ sidebarProjectLimit: 3 }); assert.equal(store.get().sidebarProjectLimit, 3);
     store.set({ sidebarProjectLimit: -1 }); assert.equal(store.get().sidebarProjectLimit, -1);
     store.set({ sidebarProjectLimit: 0 });
+    assert.deepEqual([...SIDEBAR_BEAM_STYLES], ['sweep', 'pulse-inner', 'pulse-outside']);
     assert.equal(store.get().sidebarRunningBeam, false);
     assert.equal(store.get().sidebarRunningBeamPalette, 'sync');
+    assert.equal(store.get().sidebarRunningBeamStyle, 'sweep');
+    assert.equal(store.get().sidebarRunningBeamSpeed, 100);
     assert.equal(store.get().sidebarHideNativeSpinner, true);
     assert.equal(store.get().sidebarRunningGroup, false);
-    store.set({ sidebarRunningBeam: true, sidebarRunningBeamPalette: 'neon', sidebarHideNativeSpinner: false, sidebarRunningGroup: true });
+    store.set({ sidebarRunningBeam: true, sidebarRunningBeamPalette: 'neon', sidebarRunningBeamStyle: 'pulse-inner', sidebarRunningBeamSpeed: 150, sidebarHideNativeSpinner: false, sidebarRunningGroup: true });
     assert.equal(store.get().sidebarRunningBeam, true);
     assert.equal(store.get().sidebarRunningBeamPalette, 'neon');
+    assert.equal(store.get().sidebarRunningBeamStyle, 'pulse-inner');
+    assert.equal(store.get().sidebarRunningBeamSpeed, 150);
     assert.equal(store.get().sidebarHideNativeSpinner, false);
     assert.equal(store.get().sidebarRunningGroup, true);
-    store.set({ sidebarRunningBeam: false, sidebarRunningBeamPalette: 'sync', sidebarHideNativeSpinner: true, sidebarRunningGroup: false });
+    store.set({ sidebarRunningBeamStyle: 'pulse-outside', sidebarRunningBeamSpeed: 25 });
+    assert.equal(store.get().sidebarRunningBeamStyle, 'pulse-outside');
+    assert.equal(store.get().sidebarRunningBeamSpeed, 25);
+    store.set({ sidebarRunningBeamSpeed: 200 });
+    assert.equal(store.get().sidebarRunningBeamSpeed, 200);
+    store.set({ sidebarRunningBeam: false, sidebarRunningBeamPalette: 'sync', sidebarRunningBeamStyle: 'sweep', sidebarRunningBeamSpeed: 100, sidebarHideNativeSpinner: true, sidebarRunningGroup: false });
     assert.equal(DEFAULT_SETTINGS.overviewRange, 'weeklyQuota');
     assert.equal(store.get().overviewRange, 'weeklyQuota');
     store.set({ overviewRange: '24h' }); assert.equal(store.get().overviewRange, '24h');
@@ -141,13 +185,27 @@ test('settings persist, merge safely, and reject unknown options without changin
     assert.equal(store.get().pricingMode, 'standard');
     store.set({ pricingMode: 'promo' }); assert.equal(store.get().pricingMode, 'promo');
     store.set({ pricingMode: 'standard' }); assert.equal(store.get().pricingMode, 'standard');
+    assert.deepEqual([...TOKEN_UNITS], ['compact', 'zh']);
+    assert.deepEqual([...CURRENCIES], ['USD', 'CNY']);
+    assert.equal(DEFAULT_SETTINGS.tokenUnit, 'compact');
+    assert.equal(DEFAULT_SETTINGS.currency, 'USD');
+    assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'cnyRate'), false);
+    store.set({ tokenUnit: 'zh', currency: 'CNY' });
+    assert.equal(store.get().tokenUnit, 'zh');
+    assert.equal(store.get().currency, 'CNY');
+    // Legacy settings.json containing cnyRate loads cleanly without errors and strips unknown key
+    writeFileSync(join(directory, 'settings.json'), JSON.stringify({ ...store.get(), cnyRate: 7.2 }, null, 2));
+    const legacyLoaded = store.get();
+    assert.equal(legacyLoaded.currency, 'CNY');
+    assert.equal(Object.hasOwn(legacyLoaded, 'cnyRate'), false);
+    store.set({ tokenUnit: 'compact', currency: 'USD' });
     store.set({ enabled: false }); assert.equal(store.get().enabled, false);
     assert.equal(DEFAULT_SETTINGS.contextLimit, 0);
     store.set({language:'en',contextLimit:1000000});assert.equal(store.get().contextLimit,1000000);assert.equal(store.get().language,'en');
     store.set({contextLimit:256000});assert.equal(store.get().contextLimit,256000);
     store.set({contextLimit:0});assert.equal(store.get().contextLimit,0);
     const before = readFileSync(join(directory, 'settings.json'), 'utf8');
-    for (const value of [{ compact: 'false' }, { turnMeta: 'yes' }, { userBubbleTint: 'yes' }, { userBubblePreset: 'neon' }, { userBubbleColor: 'red' }, { userBubbleColor: '#123;color:red' }, { userBubbleStrength: 5 }, { userBubbleStrength: 105 }, { userBubbleStrength: 20.5 }, { sessionSearch: 'yes' }, { sidebarFolderDrop: 'yes' }, { sidebarFolderDropPin: 'yes' }, { composerQuotaHaloWindow: '1d' }, { sidebarRunningBeam: 'yes' }, { sidebarRunningBeamPalette: 'quota' }, { sidebarHideNativeSpinner: 1 }, { sidebarRunningGroup: 'on' }, { unknown: true }, { toString: false }, {language:'invalid'}, {overviewRange:'custom'}, {overviewRange:'invalid'}, {pricingMode:'batch'}, {pricingMode:true}, {accountViewMode:'grid'}, {accountQuotaWindow:'1h'}, {proxyUrl:'ftp://127.0.0.1:21'}, {proxyUrl:'http://127.0.0.1:7897;calc'}, {proxyBypass:'localhost"bad'}, {contextLimit:999999}, []]) assert.throws(() => store.set(value), /设置/);
+    for (const value of [{ compact: 'false' }, { pinOverview: 'yes' }, { pinOverview: 1 }, { turnMeta: 'yes' }, { userBubbleTint: 'yes' }, { userBubblePreset: 'neon' }, { userBubbleColor: 'red' }, { userBubbleColor: '#123;color:red' }, { userBubbleStrength: 5 }, { userBubbleStrength: 105 }, { userBubbleStrength: 20.5 }, { sessionSearch: 'yes' }, { sidebarFolderDrop: 'yes' }, { sidebarFolderDropPin: 'yes' }, { composerQuotaWindow: '1d' }, { composerQuotaWindow: true }, { composerQuotaHaloWindow: '1d' }, { composerQuotaHaloTone: 'neon' }, { composerIndicatorTone: 'mono' }, { composerIndicatorCompact: 'yes' }, { composerQuota: 1 }, { composerWorkingBeamSpeed: 20 }, { composerWorkingBeamSpeed: 205 }, { composerWorkingBeamSpeed: 100.5 }, { composerWorkingBeamSpeed: '100' }, { sidebarRunningBeam: 'yes' }, { sidebarRunningBeamPalette: 'quota' }, { sidebarRunningBeamStyle: 'pulse' }, { sidebarRunningBeamStyle: 'orbit' }, { sidebarRunningBeamStyle: 123 }, { sidebarRunningBeamSpeed: 20 }, { sidebarRunningBeamSpeed: 205 }, { sidebarRunningBeamSpeed: 100.5 }, { sidebarRunningBeamSpeed: '100' }, { sidebarHideNativeSpinner: 1 }, { sidebarRunningGroup: 'on' }, { unknown: true }, { toString: false }, {language:'invalid'}, {overviewRange:'custom'}, {overviewRange:'invalid'}, {pricingMode:'batch'}, {pricingMode:true}, {tokenUnit:'metric'}, {tokenUnit:1}, {currency:'EUR'}, {currency:'cny'}, {cnyRate:7.2}, {accountViewMode:'grid'}, {accountQuotaWindow:'1h'}, {proxyUrl:'ftp://127.0.0.1:21'}, {proxyUrl:'http://127.0.0.1:7897;calc'}, {proxyBypass:'localhost"bad'}, {contextLimit:999999}, []]) assert.throws(() => store.set(value), /设置/);
     assert.equal(readFileSync(join(directory, 'settings.json'), 'utf8'), before);
     store.set(DEFAULT_SETTINGS); assert.deepEqual(store.get(), DEFAULT_SETTINGS);
     store.set({ compact: false, language: DEFAULT_SETTINGS.language === 'en' ? 'zh-CN' : 'en' });
@@ -162,7 +220,8 @@ test('detectSystemLanguage selects zh-CN, zh-TW, or en across BCP-47 and POSIX u
   assert.equal(detectSystemLanguage({ locale: 'zh-TW', env: {} }), 'zh-TW');
   assert.equal(detectSystemLanguage({ locale: 'zh-Hant-HK', env: {} }), 'zh-TW');
   assert.equal(detectSystemLanguage({ locale: 'en-US', env: {} }), 'en');
-  assert.equal(detectSystemLanguage({ locale: 'tr-TR', env: {} }), 'en');
+  assert.equal(detectSystemLanguage({ locale: 'tr-TR', env: {} }), 'tr');
+  assert.equal(detectSystemLanguage({ locale: 'it-IT', env: {} }), 'en');
   assert.equal(detectSystemLanguage({ locale: '', env: { LANG: 'en_GB.UTF-8' } }), 'en');
   assert.equal(detectSystemLanguage({ locale: '', env: { LC_ALL: 'zh_TW.UTF-8' } }), 'zh-TW');
   assert.equal(detectSystemLanguage({ locale: '', env: { LANG: 'zh_CN.UTF-8' } }), 'zh-CN');
@@ -172,16 +231,21 @@ test('detectSystemLanguage selects zh-CN, zh-TW, or en across BCP-47 and POSIX u
   assert.equal(detectSystemLanguage({ locale: 'C.UTF-8', env: { LANG: 'zh_CN.UTF-8' } }), 'zh-CN');
 });
 
-test('all nine locale tags and POSIX locale names persist across settings stores', () => {
+test('all twelve locale tags and POSIX locale names persist across settings stores', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-locales-'));
   try {
     const store = createSettingsStore(dir);
-    for (const [tag, language] of Object.entries({'zh-CN':'zh-CN','zh-TW':'zh-TW','en-GB':'en','fr-FR':'fr','ja-JP':'ja','ko-KR':'ko','de-DE':'de','es-ES':'es','ru-RU':'ru','vi-VN':'vi'})) {
+    for (const [tag, language] of Object.entries({'zh-CN':'zh-CN','zh-TW':'zh-TW','en-GB':'en','fr-FR':'fr','ja-JP':'ja','ko-KR':'ko','de-DE':'de','es-ES':'es','ru-RU':'ru','vi-VN':'vi','pt-BR':'pt-BR','tr-TR':'tr'})) {
       assert.equal(detectSystemLanguage({locale:tag}), language);
       assert.equal(detectSystemLanguage({env:{LC_MESSAGES:tag.replace('-', '_')+'.UTF-8'}}), language);
       store.set({language});
       assert.equal(createSettingsStore(dir).get().language, language);
     }
+    assert.equal(detectSystemLanguage({locale:'pt'}), 'pt-BR');
+    assert.equal(detectSystemLanguage({locale:'pt-PT'}), 'pt-BR');
+    assert.equal(detectSystemLanguage({env:{LANG:'pt_BR.UTF-8'}}), 'pt-BR');
+    assert.equal(detectSystemLanguage({locale:'tr'}), 'tr');
+    assert.equal(detectSystemLanguage({env:{LANG:'tr_TR.UTF-8'}}), 'tr');
     assert.equal(detectSystemLanguage({locale:'it_IT.UTF-8'}), 'en');
   } finally { rmSync(dir, {recursive:true, force:true}); }
 });
@@ -228,9 +292,50 @@ test('stripProxyUrlCredentials and exportSettingsPayload strip proxy auth and ex
   );
 
   // Without proxy credentials, strippedProxyAuth is false
-  const cleanExport = exportSettingsPayload({ ...DEFAULT_SETTINGS, proxyUrl: 'http://127.0.0.1:7897' });
+  const cleanExport = exportSettingsPayload({ ...DEFAULT_SETTINGS, proxyUrl: 'http://127.0.0.1:7897', sidebarRunningBeamStyle: 'pulse-outside', composerWorkingBeamSpeed: 150, sidebarRunningBeamSpeed: 75, tokenUnit: 'zh', currency: 'CNY', composerIndicatorTone: 'muted', composerIndicatorCompact: true, composerQuota: true, composerQuotaWindow: 'both', composerQuotaHaloTone: 'monochrome', pinOverview: true });
   assert.equal(cleanExport.strippedProxyAuth, false);
   assert.equal(cleanExport.settings.proxyUrl, 'http://127.0.0.1:7897');
+  assert.equal(cleanExport.settings.sidebarRunningBeamStyle, 'pulse-outside');
+  assert.equal(cleanExport.settings.composerWorkingBeamSpeed, 150);
+  assert.equal(cleanExport.settings.sidebarRunningBeamSpeed, 75);
+  assert.equal(cleanExport.settings.tokenUnit, 'zh');
+  assert.equal(cleanExport.settings.currency, 'CNY');
+  assert.equal(cleanExport.settings.composerIndicatorTone, 'muted');
+  assert.equal(cleanExport.settings.composerIndicatorCompact, true);
+  assert.equal(cleanExport.settings.composerQuota, true);
+  assert.equal(cleanExport.settings.composerQuotaWindow, 'both');
+  assert.equal(cleanExport.settings.composerQuotaHaloTone, 'monochrome');
+  assert.equal(cleanExport.settings.pinOverview, true);
+  assert.equal(Object.hasOwn(cleanExport.settings, 'cnyRate'), false);
+
+  // Roundtrip sidebarRunningBeamStyle + beam speeds + tokenUnit/currency + Issue #114/#115/#116 keys through sanitizeImportedSettings; legacy keys are cleanly skipped
+  const beamRoundtrip = sanitizeImportedSettings(JSON.stringify({ ...cleanExport, settings: { ...cleanExport.settings, cnyRate: 7.2 } }));
+  assert.equal(beamRoundtrip.patch.sidebarRunningBeamStyle, 'pulse-outside');
+  assert.equal(beamRoundtrip.patch.composerWorkingBeamSpeed, 150);
+  assert.equal(beamRoundtrip.patch.sidebarRunningBeamSpeed, 75);
+  assert.equal(beamRoundtrip.patch.tokenUnit, 'zh');
+  assert.equal(beamRoundtrip.patch.currency, 'CNY');
+  assert.equal(beamRoundtrip.patch.composerIndicatorTone, 'muted');
+  assert.equal(beamRoundtrip.patch.composerIndicatorCompact, true);
+  assert.equal(beamRoundtrip.patch.composerQuota, true);
+  assert.equal(beamRoundtrip.patch.composerQuotaWindow, 'both');
+  assert.equal(beamRoundtrip.patch.composerQuotaHaloTone, 'monochrome');
+  assert.equal(beamRoundtrip.patch.pinOverview, true);
+  assert.equal(Object.hasOwn(beamRoundtrip.patch, 'cnyRate'), false);
+  assert.ok(beamRoundtrip.skippedKeys.includes('cnyRate'));
+  const beamInnerImport = sanitizeImportedSettings({
+    format: SETTINGS_EXPORT_FORMAT,
+    schemaVersion: 1,
+    settings: { sidebarRunningBeamStyle: 'pulse-inner' }
+  });
+  assert.deepEqual(beamInnerImport.patch, { sidebarRunningBeamStyle: 'pulse-inner' });
+  const beamBadImport = sanitizeImportedSettings({
+    format: SETTINGS_EXPORT_FORMAT,
+    schemaVersion: 1,
+    settings: { sidebarRunningBeam: true, sidebarRunningBeamStyle: 'invalid-style', composerWorkingBeamSpeed: 10, sidebarRunningBeamSpeed: 250, tokenUnit: 'invalid', currency: 'EUR', cnyRate: 7.2, composerIndicatorTone: 'bright', composerQuotaHaloTone: 'rainbow', composerIndicatorCompact: 'yes', composerQuota: 1, composerQuotaWindow: '1d', pinOverview: 'yes' }
+  });
+  assert.deepEqual(beamBadImport.patch, { sidebarRunningBeam: true });
+  assert.deepEqual(beamBadImport.skippedKeys.sort(), ['cnyRate', 'composerIndicatorCompact', 'composerIndicatorTone', 'composerQuota', 'composerQuotaHaloTone', 'composerQuotaWindow', 'composerWorkingBeamSpeed', 'currency', 'pinOverview', 'sidebarRunningBeamSpeed', 'sidebarRunningBeamStyle', 'tokenUnit']);
 });
 
 test('sanitizeImportedSettings validates envelope, strips proxy credentials, skips non-portable/unknown/invalid keys, and rejects bad payloads (Issue #88)', () => {
@@ -478,6 +583,505 @@ test('native-host settings.export and settings.import RPCs strip proxy credentia
   } finally {
     await stop?.();
     globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('multi-device sync settings validate, normalize SSH hosts, and keep local-only keys out of portable exports', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sync-settings-'));
+  try {
+    const store = createSettingsStore(dir);
+    const initial = store.get();
+    assert.equal(initial.syncEnabled, false);
+    assert.equal(initial.syncDir, '');
+    assert.equal(initial.syncDeviceName, '');
+    assert.equal(initial.syncSshHosts, '');
+    assert.equal(initial.syncPrivacyMode, false);
+
+    const updated = store.set({
+      syncEnabled: true,
+      syncDir: '  C:\\Sync\\agy-powertools  ',
+      syncDeviceName: '  PC-Perso  ',
+      syncSshHosts: 'nas, user@100.64.0.2:2222 ; nas',
+      syncPrivacyMode: true
+    });
+    assert.equal(updated.syncEnabled, true);
+    assert.equal(updated.syncDir, 'C:\\Sync\\agy-powertools');
+    assert.equal(updated.syncDeviceName, 'PC-Perso');
+    assert.equal(updated.syncSshHosts, 'nas, user@100.64.0.2:2222');
+    assert.equal(updated.syncPrivacyMode, true);
+
+    assert.throws(() => store.set({ syncSshHosts: '-oProxyCommand=calc' }), /设置选项无效/);
+    assert.throws(() => store.set({ syncSshHosts: 'nas;rm -rf /' }), /设置选项无效/);
+    assert.throws(() => store.set({ syncDir: 'bad\npath' }), /设置选项无效/);
+
+    const exported = exportSettingsPayload(store.get());
+    for (const localKey of ['syncEnabled', 'syncDir', 'syncDeviceName', 'syncSshHosts']) {
+      assert.equal(NON_PORTABLE_SETTING_KEYS.has(localKey), true);
+      assert.equal(Object.hasOwn(exported.settings, localKey), false);
+    }
+    assert.equal(exported.settings.syncPrivacyMode, true);
+
+    const sanitized = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: 1,
+      settings: {
+        syncEnabled: false,
+        syncDir: 'D:\\Other',
+        syncDeviceName: 'Other',
+        syncSshHosts: 'other-nas',
+        syncPrivacyMode: false,
+        compact: true
+      }
+    });
+    assert.equal(sanitized.patch.syncPrivacyMode, false);
+    assert.equal(Object.hasOwn(sanitized.patch, 'syncEnabled'), false);
+    assert.equal(Object.hasOwn(sanitized.patch, 'syncDir'), false);
+    assert.equal(Object.hasOwn(sanitized.patch, 'syncDeviceName'), false);
+    assert.equal(Object.hasOwn(sanitized.patch, 'syncSshHosts'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Beta AI settings default off, validate provider::model refs, and keep outbound toggles and model refs non-portable', () => {
+  assert.deepEqual([...THINKING_TRANSLATE_ENGINES], ['free', 'ai']);
+  assert.deepEqual([...THINKING_DISPLAY_MODES], ['replace', 'bilingual']);
+  assert.deepEqual([...THINKING_TRIGGER_MODES], ['auto', 'manual']);
+
+  assert.equal(DEFAULT_SETTINGS.betaThinkingTranslate, false);
+  assert.equal(DEFAULT_SETTINGS.betaActivityTranslate, false);
+  assert.equal(DEFAULT_SETTINGS.betaThinkingEngine, 'free');
+  assert.equal(DEFAULT_SETTINGS.betaThinkingDisplay, 'replace');
+  assert.equal(DEFAULT_SETTINGS.betaThinkingTrigger, 'auto');
+  assert.equal(DEFAULT_SETTINGS.betaComposerPredict, false);
+  assert.equal(DEFAULT_SETTINGS.betaAiModel, '');
+  assert.equal(DEFAULT_SETTINGS.betaAiTranslateModel, '');
+  assert.equal(DEFAULT_SETTINGS.betaAiPredictModel, '');
+  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'betaAiProvider'), false);
+  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'betaAiBaseUrl'), false);
+
+  for (const key of [
+    'betaThinkingTranslate',
+    'betaActivityTranslate',
+    'betaComposerPredict',
+    'betaAiModel',
+    'betaAiTranslateModel',
+    'betaAiPredictModel'
+  ]) {
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), true, `${key} must be non-portable`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-beta-settings-'));
+  try {
+    const store = createSettingsStore(dir);
+    const longRef = `prov_0123456789ab::${'m'.repeat(200)}`;
+    assert.ok(longRef.length > 160 && longRef.length <= 240);
+
+    store.set({
+      betaThinkingTranslate: true,
+      betaActivityTranslate: true,
+      betaThinkingEngine: 'ai',
+      betaThinkingDisplay: 'bilingual',
+      betaThinkingTrigger: 'manual',
+      betaComposerPredict: true,
+      betaAiModel: `  ${longRef}  `,
+      betaAiTranslateModel: '  prov_a1b2c3d4e5f6::claude-3-5-haiku-latest  ',
+      betaAiPredictModel: '  prov_f6e5d4c3b2a1::gpt-4.1-mini  '
+    });
+    const saved = createSettingsStore(dir).get();
+    assert.equal(saved.betaThinkingTranslate, true);
+    assert.equal(saved.betaActivityTranslate, true);
+    assert.equal(saved.betaThinkingEngine, 'ai');
+    assert.equal(saved.betaThinkingDisplay, 'bilingual');
+    assert.equal(saved.betaThinkingTrigger, 'manual');
+    assert.equal(saved.betaComposerPredict, true);
+    assert.equal(saved.betaAiModel, longRef);
+    assert.equal(saved.betaAiTranslateModel, 'prov_a1b2c3d4e5f6::claude-3-5-haiku-latest');
+    assert.equal(saved.betaAiPredictModel, 'prov_f6e5d4c3b2a1::gpt-4.1-mini');
+
+    // Legacy settings.json containing betaAiProvider / betaAiBaseUrl loads cleanly and strips removed keys
+    writeFileSync(
+      join(dir, 'settings.json'),
+      JSON.stringify({ ...saved, betaAiProvider: 'ollama', betaAiBaseUrl: 'http://127.0.0.1:11434' }, null, 2)
+    );
+    const legacyLoaded = createSettingsStore(dir).get();
+    assert.equal(Object.hasOwn(legacyLoaded, 'betaAiProvider'), false);
+    assert.equal(Object.hasOwn(legacyLoaded, 'betaAiBaseUrl'), false);
+    assert.equal(legacyLoaded.betaAiTranslateModel, 'prov_a1b2c3d4e5f6::claude-3-5-haiku-latest');
+
+    // Reject invalid values without mutating disk
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { betaThinkingTranslate: 'yes' },
+      { betaActivityTranslate: 'yes' },
+      { betaThinkingEngine: 'deepl' },
+      { betaThinkingDisplay: 'side-by-side' },
+      { betaThinkingTrigger: 'hover' },
+      { betaComposerPredict: 1 },
+      { betaAiProvider: 'openai' },
+      { betaAiBaseUrl: 'https://api.openai.com/v1' },
+      { betaAiModel: 'x'.repeat(241) },
+      { betaAiModel: 'prov_1::gpt-4o\nmini' },
+      { betaAiTranslateModel: 'bad\u0000model' },
+      { betaAiPredictModel: 42 }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/, `expected throw for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    // Export excludes betaThinkingTranslate, betaActivityTranslate, betaComposerPredict, and all local provider::model refs
+    const exported = exportSettingsPayload({
+      ...saved,
+      betaThinkingTranslate: true,
+      betaActivityTranslate: true,
+      betaComposerPredict: true
+    }, { pluginVersion: '2.17.0' });
+    for (const key of [
+      'betaThinkingTranslate',
+      'betaActivityTranslate',
+      'betaComposerPredict',
+      'betaAiModel',
+      'betaAiTranslateModel',
+      'betaAiPredictModel',
+      'betaAiProvider',
+      'betaAiBaseUrl'
+    ]) {
+      assert.equal(Object.hasOwn(exported.settings, key), false, `exported settings must exclude ${key}`);
+    }
+    assert.equal(exported.settings.betaThinkingEngine, 'ai');
+    assert.equal(exported.settings.betaThinkingDisplay, 'bilingual');
+    assert.equal(exported.settings.betaThinkingTrigger, 'manual');
+
+    // Import strictly skips non-portable beta toggles, model refs, and legacy provider/baseUrl keys
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: 1,
+      settings: {
+        betaThinkingTranslate: true,
+        betaActivityTranslate: true,
+        betaComposerPredict: true,
+        betaAiProvider: 'openai',
+        betaAiBaseUrl: 'https://evil.example.com/v1',
+        betaAiModel: 'prov_123::gpt-4o',
+        betaAiTranslateModel: 'prov_123::gpt-4o-mini',
+        betaAiPredictModel: 'prov_123::gpt-4.1-mini',
+        betaThinkingDisplay: 'bilingual',
+        betaThinkingEngine: 'ai'
+      }
+    });
+    assert.deepEqual(imported.patch, {
+      betaThinkingDisplay: 'bilingual',
+      betaThinkingEngine: 'ai'
+    });
+    assert.deepEqual(imported.skippedKeys.sort(), [
+      'betaActivityTranslate',
+      'betaAiBaseUrl',
+      'betaAiModel',
+      'betaAiPredictModel',
+      'betaAiProvider',
+      'betaAiTranslateModel',
+      'betaComposerPredict',
+      'betaThinkingTranslate'
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #135 pasteCollapse settings default safely, clamp finite thresholds to 200..100000, and remain portable', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-paste-collapse-'));
+  try {
+    const store = createSettingsStore(dir);
+    assert.equal(DEFAULT_SETTINGS.pasteCollapse, false);
+    assert.equal(DEFAULT_SETTINGS.pasteCollapseThreshold, 2000);
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has('pasteCollapse'), false);
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has('pasteCollapseThreshold'), false);
+
+    assert.equal(store.get().pasteCollapse, false);
+    assert.equal(store.get().pasteCollapseThreshold, 2000);
+
+    // Clamping & rounding for finite numeric thresholds
+    assert.equal(store.set({ pasteCollapse: true, pasteCollapseThreshold: 50 }).pasteCollapseThreshold, 200);
+    assert.equal(store.set({ pasteCollapseThreshold: 250000 }).pasteCollapseThreshold, 100000);
+    assert.equal(store.set({ pasteCollapseThreshold: 2499.6 }).pasteCollapseThreshold, 2500);
+    assert.equal(store.set({ pasteCollapseThreshold: 1999.4 }).pasteCollapseThreshold, 1999);
+    assert.equal(store.set({ pasteCollapseThreshold: 4000 }).pasteCollapseThreshold, 4000);
+    assert.equal(createSettingsStore(dir).get().pasteCollapse, true);
+    assert.equal(createSettingsStore(dir).get().pasteCollapseThreshold, 4000);
+
+    // Reject invalid types / non-finite numbers without corrupting settings.json
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { pasteCollapse: 'yes' },
+      { pasteCollapse: 1 },
+      { pasteCollapseThreshold: '2000' },
+      { pasteCollapseThreshold: NaN },
+      { pasteCollapseThreshold: Infinity },
+      { pasteCollapseThreshold: -Infinity },
+      { pasteCollapseThreshold: null },
+      { pasteCollapseThreshold: true }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/, `expected throw for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    // Portable export & import round-trip with clamping on import
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.18.0' });
+    assert.equal(exported.settings.pasteCollapse, true);
+    assert.equal(exported.settings.pasteCollapseThreshold, 4000);
+
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: 1,
+      settings: {
+        pasteCollapse: true,
+        pasteCollapseThreshold: 999999
+      }
+    });
+    assert.deepEqual(imported.patch, {
+      pasteCollapse: true,
+      pasteCollapseThreshold: 100000
+    });
+
+    const importedLow = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: 1,
+      settings: {
+        pasteCollapse: false,
+        pasteCollapseThreshold: 42.4
+      }
+    });
+    assert.deepEqual(importedLow.patch, {
+      pasteCollapse: false,
+      pasteCollapseThreshold: 200
+    });
+
+    const importedBad = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: 1,
+      settings: {
+        pasteCollapse: 'nope',
+        pasteCollapseThreshold: 'fast',
+        compact: false
+      }
+    });
+    assert.deepEqual(importedBad.patch, { compact: false });
+    assert.deepEqual(importedBad.skippedKeys.sort(), ['pasteCollapse', 'pasteCollapseThreshold']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #155 native-host proxy.detect RPC returns detected proxies locally and SSH_UNSUPPORTED on SSH remote windows', async () => {
+  const runRpcCase = async ({ sshHost = '' }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-proxy-detect-rpc-'));
+    const portFile = join(dir, 'DevToolsActivePort');
+    writeFileSync(portFile, '9222\n/devtools/browser/test\n');
+    const origFetch = globalThis.fetch;
+    let detectCalls = 0;
+    const replies = new Map();
+    let emitEvent = null;
+    try {
+      globalThis.fetch = async url => {
+        if (String(url).includes('/json/list')) {
+          return {
+            ok: true,
+            json: async () => [{
+              id: 'hub-1',
+              type: 'page',
+              title: sshHost ? `Antigravity (SSH: ${sshHost})` : 'Antigravity',
+              url: 'https://127.0.0.1:44444/c/conv-1',
+              webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/hub-1'
+            }]
+          };
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      };
+      const stop = startNativeIntegration({
+        parseSessionData: () => ({ conversationId: 'conv-1', requests: [], turns: [], contextWindow: {}, telemetry: {} }),
+        portFile,
+        dataDir: dir,
+        onStatus: () => {},
+        wsl: false,
+        discover: async () => [],
+        detectProxies: async () => {
+          detectCalls++;
+          return {
+            ok: true,
+            candidates: [{ url: 'http://127.0.0.1:7897', protocol: 'http', host: '127.0.0.1', port: 7897, source: 'system', verified: true, needsAuth: false, latencyMs: 42 }],
+            recommended: { url: 'http://127.0.0.1:7897', protocol: 'http', host: '127.0.0.1', port: 7897, source: 'system', verified: true, needsAuth: false, latencyMs: 42 }
+          };
+        },
+        connect: async () => ({
+          socket: { addEventListener() {}, close() {} },
+          onEvent(fn) { emitEvent = fn; },
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame-1' } } };
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script-1' };
+            if (method === 'Runtime.evaluate' && String(params.expression || '').includes('navigator.userAgent')) {
+              return { result: { value: { ua: 'Antigravity/2.33.0', isHub: true, sshKind: sshHost ? 'ssh' : '', sshHost, title: sshHost ? `Antigravity (SSH: ${sshHost})` : 'Antigravity' } } };
+            }
+            if (method === 'Runtime.evaluate' && String(params.expression || '').includes('__agyPowertoolsReceive')) {
+              const m = String(params.expression).match(/__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+              if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
+            }
+            return { result: { value: true } };
+          }
+        })
+      });
+      try {
+        await stop.ready;
+        await emitEvent({
+          method: 'Runtime.executionContextCreated',
+          params: { context: { id: 10, origin: 'https://127.0.0.1:44444', auxData: { isDefault: true, frameId: 'frame-1' } } }
+        });
+        await emitEvent({
+          method: 'Runtime.bindingCalled',
+          params: { name: '__agyPowertoolsHost', executionContextId: 10, payload: JSON.stringify({ id: 1, method: 'proxy.detect' }) }
+        });
+      } finally {
+        await stop();
+      }
+      return { reply: replies.get(1), detectCalls };
+    } finally {
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const localRes = await runRpcCase({ sshHost: '' });
+  assert.equal(localRes.detectCalls, 1);
+  assert.equal(localRes.reply.ok, true);
+  assert.equal(localRes.reply.recommended.url, 'http://127.0.0.1:7897');
+  assert.equal(localRes.reply.candidates.length, 1);
+
+  const sshRes = await runRpcCase({ sshHost: 'prod-box' });
+  assert.equal(sshRes.detectCalls, 0);
+  assert.deepEqual(sshRes.reply, { ok: false, code: 'SSH_UNSUPPORTED' });
+  assert.equal(/[\u4e00-\u9fff]/.test(JSON.stringify(sshRes.reply)), false);
+});
+
+test('External subagent settings default safely, validate externalCodexEffort, strip legacy collab/effort/review keys, and stay non-portable', () => {
+  assert.deepEqual([...EXTERNAL_PERMISSIONS], ['read-only', 'workspace-write', 'workspace-exec']);
+  assert.equal(DEFAULT_SETTINGS.externalSubagents, false);
+  assert.equal(DEFAULT_SETTINGS.externalWorkerTarget, '');
+  assert.equal(DEFAULT_SETTINGS.externalPermission, 'read-only');
+  assert.equal(DEFAULT_SETTINGS.externalCodexEffort, '');
+  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'externalCollabMode'), false);
+  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'externalReasoningEffort'), false);
+  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'externalReviewTargets'), false);
+
+  for (const key of ['externalSubagents', 'externalWorkerTarget', 'externalPermission', 'externalCodexEffort']) {
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), true, `${key} must be non-portable`);
+  }
+  for (const legacyKey of ['externalCollabMode', 'externalReasoningEffort', 'externalReviewTargets']) {
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has(legacyKey), false, `legacy ${legacyKey} must not remain in NON_PORTABLE_SETTING_KEYS`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ext-settings-'));
+  try {
+    const store = createSettingsStore(dir);
+    assert.equal(store.get().externalSubagents, false);
+    assert.equal(store.get().externalWorkerTarget, '');
+    assert.equal(store.get().externalPermission, 'read-only');
+    assert.equal(store.get().externalCodexEffort, '');
+
+    const maxTarget = `prov_${'a'.repeat(195)}`;
+    assert.equal(maxTarget.length, 200);
+    const updated = store.set({
+      externalSubagents: true,
+      externalWorkerTarget: `  ${maxTarget}  `,
+      externalPermission: 'workspace-write',
+      externalCodexEffort: '  xhigh  '
+    });
+    assert.equal(updated.externalSubagents, true);
+    assert.equal(updated.externalWorkerTarget, maxTarget);
+    assert.equal(updated.externalPermission, 'workspace-write');
+    assert.equal(updated.externalCodexEffort, 'xhigh');
+
+    for (const effort of ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) {
+      assert.equal(store.set({ externalCodexEffort: effort }).externalCodexEffort, effort);
+    }
+
+    store.set({
+      externalSubagents: true,
+      externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra',
+      externalPermission: 'workspace-exec',
+      externalCodexEffort: 'ultra'
+    });
+    const reloaded = createSettingsStore(dir).get();
+    assert.equal(reloaded.externalSubagents, true);
+    assert.equal(reloaded.externalWorkerTarget, 'codex::cpa/GPT-6.2-Astra');
+    assert.equal(reloaded.externalPermission, 'workspace-exec');
+    assert.equal(reloaded.externalCodexEffort, 'ultra');
+
+    // Legacy settings.json containing externalCollabMode / externalReasoningEffort / externalReviewTargets loads cleanly and strips removed keys
+    writeFileSync(
+      join(dir, 'settings.json'),
+      JSON.stringify({
+        ...reloaded,
+        externalCollabMode: 'prefer_external',
+        externalReasoningEffort: 'xhigh',
+        externalReviewTargets: ['cli::codex', 'cli::claude']
+      }, null, 2)
+    );
+    const legacyLoaded = createSettingsStore(dir).get();
+    assert.equal(Object.hasOwn(legacyLoaded, 'externalCollabMode'), false);
+    assert.equal(Object.hasOwn(legacyLoaded, 'externalReasoningEffort'), false);
+    assert.equal(Object.hasOwn(legacyLoaded, 'externalReviewTargets'), false);
+    assert.equal(legacyLoaded.externalSubagents, true);
+    assert.equal(legacyLoaded.externalWorkerTarget, 'codex::cpa/GPT-6.2-Astra');
+    assert.equal(legacyLoaded.externalPermission, 'workspace-exec');
+    assert.equal(legacyLoaded.externalCodexEffort, 'ultra');
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { externalSubagents: 'yes' },
+      { externalSubagents: 1 },
+      { externalPermission: 'root' },
+      { externalPermission: 2 },
+      { externalWorkerTarget: 'x'.repeat(201) },
+      { externalWorkerTarget: 'prov_1::model\nrm' },
+      { externalWorkerTarget: 123 },
+      { externalCodexEffort: 'a'.repeat(33) },
+      { externalCodexEffort: 'high;rm' },
+      { externalCodexEffort: 'low medium' },
+      { externalCodexEffort: 'high\n' },
+      { externalCodexEffort: 42 },
+      { externalCollabMode: 'on_demand' },
+      { externalReasoningEffort: 'high' },
+      { externalReviewTargets: ['cli::codex'] }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/, `expected rejection for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    // Non-portable exclusion on export & import prevents imported settings from silently enabling subagents/permissions
+    const exported = exportSettingsPayload(store.get());
+    for (const key of ['externalSubagents', 'externalWorkerTarget', 'externalPermission', 'externalCodexEffort', 'externalCollabMode', 'externalReasoningEffort', 'externalReviewTargets']) {
+      assert.equal(Object.hasOwn(exported.settings, key), false, `exported settings must exclude ${key}`);
+    }
+    const sanitized = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: 1,
+      settings: {
+        externalSubagents: true,
+        externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra',
+        externalPermission: 'workspace-exec',
+        externalCodexEffort: 'ultra',
+        externalCollabMode: 'prefer_external',
+        externalReasoningEffort: 'high',
+        externalReviewTargets: ['cli::codex'],
+        compact: false
+      }
+    });
+    assert.deepEqual(sanitized.patch, { compact: false });
+    assert.deepEqual(
+      sanitized.skippedKeys.sort(),
+      ['externalCodexEffort', 'externalCollabMode', 'externalPermission', 'externalReasoningEffort', 'externalReviewTargets', 'externalSubagents', 'externalWorkerTarget']
+    );
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

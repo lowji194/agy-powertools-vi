@@ -7,6 +7,5 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 command = "cmd.exe /d /s /c """ & scriptDir & "\relaunch-antigravity.cmd"""
 
-' Window style 0 keeps the helper console completely hidden. Do not wait here:
-' the worker must survive the sidecar process that requested the relaunch.
+' Window style 0 keeps the helper console completely hidden.
 shell.Run command, 0, False

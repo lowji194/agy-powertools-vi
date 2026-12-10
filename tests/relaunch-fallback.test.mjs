@@ -20,7 +20,8 @@ function createFakeVault(initial = {}) {
     slots,
     has(target) { return slots.has(target); },
     inspect(target) {
-      return slots.has(target) ? { exists: true, hash: hashOf(slots.get(target)) } : { exists: false, hash: '' };
+      const value = slots.get(target);
+      return slots.has(target) ? { exists: true, hash: hashOf(value), email: `${String(value).slice(4)}@example.com` } : { exists: false, hash: '' };
     },
     copy(from, to) {
       if (!slots.has(from)) return { ok: false, error: 'missing source' };
@@ -146,7 +147,7 @@ test('accounts.switchAccount and completeAdd return manualRestartRequired when r
   }
 });
 
-function createSidecarDomSandbox(html, { fetchImpl }) {
+function createSidecarDomSandbox(html, { fetchImpl, clock = Date }) {
   const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   assert.ok(scriptMatches.length >= 1, 'Expected inline script in sidecar HTML');
   const scriptCode = scriptMatches[scriptMatches.length - 1][1];
@@ -185,10 +186,15 @@ function createSidecarDomSandbox(html, { fetchImpl }) {
   elements.get('cmd-box').hidden = true;
   elements.get('copy-cmd-btn').hidden = true;
   elements.get('feedback').hidden = true;
+  elements.get('install-update-btn').hidden = true;
+  elements.get('download-link').hidden = true;
+  elements.get('update-feedback').hidden = true;
+  elements.get('update-notes').hidden = true;
 
   const timeouts = [];
   const intervals = [];
   const ctx = vm.createContext({
+    Date: clock,
     URLSearchParams,
     location: { search: '?token=test-tok', reload() {} },
     document: {
@@ -220,7 +226,7 @@ function createSidecarDomSandbox(html, { fetchImpl }) {
   return { elements, timeouts, intervals };
 }
 
-test('renderAuxPaneHtml includes relaunchBlocked copy across all 9 languages and preserves blocked/timeout feedback across healthy polls', async () => {
+test('renderAuxPaneHtml includes relaunchBlocked copy across the tested languages and preserves blocked/timeout feedback across healthy polls', async () => {
   for (const lang of SUPPORTED_LANGUAGES) {
     const html = renderAuxPaneHtml({ version: '2.18.0', language: lang });
     assert.ok(html.includes('relaunchBlocked'), `${lang} HTML missing relaunchBlocked`);
@@ -653,6 +659,8 @@ test('ProxySettings surfaces error feedback and never wedges on green relaunchin
 
   const renderSettings = () => { activeComponent = 'settings'; hookIdx = 0; return panels.Settings(); };
   let tree = renderSettings();
+  find(tree, 'agy-settings-cat-accounts').props.onClick();
+  tree = renderSettings();
   const applyBtn = find(tree, 'agy-proxy-apply-btn');
   assert.ok(applyBtn);
 
@@ -874,4 +882,443 @@ test('Issue #100: Aux Pane resets update progress on installing -> idle, updates
   assert.equal(sb2.elements.get('update-feedback').hidden, true);
   assert.equal(sb2.elements.get('update-feedback').textContent, '');
   assert.equal(sb2.elements.get('state-text').textContent, 'Agy Powertools 2.18.2');
+});
+
+test('PR #106: Aux Pane guards submitting phase, out-of-order status/progress polls, non-active POST replies, and retry failure timestamps', async () => {
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const idle = { status: 'idle' };
+  const available = { status: 'available', version: '2.20.0', canInstall: true, notes: 'Release notes', releaseUrl: 'https://example.org/release' };
+
+  async function makeSidecar(initial = idle, clock = Date, version = '') {
+    const replies = {
+      '/api/status': { healthy: true, update: initial, ...(version ? { version } : {}) },
+      '/api/update/check': available,
+      '/api/update/install': { status: 'preparing' },
+      '/api/update/status': idle
+    };
+    const { elements, intervals } = createSidecarDomSandbox(renderAuxPaneHtml({ version, language: 'en' }), {
+      clock,
+      fetchImpl: async url => {
+        const data = await replies[url.split('?')[0]];
+        return { ok: !data.error || !!data.status, json: async () => data };
+      }
+    });
+    await tick();
+    const el = id => elements.get(id);
+    return {
+      replies,
+      el,
+      check: el('check-update-btn'),
+      install: el('install-update-btn'),
+      feedback: el('update-feedback'),
+      click: async btn => { await btn.trigger('click'); await tick(); },
+      fastPoll: () => intervals.find(i => i.ms === 900 && !i.cleared),
+      poll: () => intervals.find(i => i.ms === 3000).fn()
+    };
+  }
+
+  // 1. Out-of-order submitting POST, delayed idle /api/status, and stale installing /api/status vs fast idle /api/update/status
+  const ui = await makeSidecar();
+  await ui.click(ui.check);
+  const post = Promise.withResolvers();
+  ui.replies['/api/update/install'] = post.promise;
+  await ui.click(ui.install);
+  await ui.poll(); // idle while POST is still pending (submitting phase)
+  assert.equal(ui.check.disabled, true);
+  assert.equal(ui.install.disabled, true);
+  assert.match(ui.feedback.textContent, /Preparing/);
+
+  const delayed = Promise.withResolvers();
+  ui.replies['/api/status'] = delayed.promise;
+  const oldIdle = ui.poll();
+  post.resolve({ status: 'preparing' });
+  await tick();
+  delayed.resolve({ healthy: true, update: idle });
+  await oldIdle;
+  assert.match(ui.feedback.textContent, /Preparing/);
+  assert.equal(ui.check.disabled, true);
+
+  const stale = Promise.withResolvers();
+  ui.replies['/api/status'] = stale.promise;
+  const oldProgress = ui.poll();
+  const fast = ui.fastPoll();
+  await fast.fn(); // dedicated /api/update/status returns idle with higher requestId
+  stale.resolve({ healthy: true, update: { status: 'installing' } });
+  await oldProgress;
+  assert.equal(fast.cleared, true);
+  assert.equal(ui.feedback.hidden, true);
+  assert.equal(ui.check.disabled, false);
+  for (const id of ['install-update-btn', 'download-link', 'update-notes']) assert.equal(ui.el(id).hidden, true, id);
+
+  // 2. Non-active POST reply (failed/error) preserves retry error without starting fast poll
+  const uiErr = await makeSidecar({ status: 'completed' });
+  assert.match(uiErr.feedback.textContent, /completed/i);
+  uiErr.replies['/api/status'].update = idle;
+  await uiErr.poll();
+  assert.equal(uiErr.feedback.hidden, true);
+
+  await uiErr.click(uiErr.check);
+  uiErr.replies['/api/update/install'] = { error: 'Worker could not start' };
+  await uiErr.click(uiErr.install);
+  await uiErr.poll();
+  assert.equal(uiErr.feedback.textContent, 'Worker could not start');
+  assert.equal(uiErr.feedback.hidden, false);
+  assert.equal(uiErr.install.hidden, false);
+  assert.equal(uiErr.install.disabled, false);
+  assert.equal(uiErr.fastPoll(), undefined);
+
+  // 3. Older persisted failure (at < lastUpdateActionAt) cannot clobber a newer retry install POST error
+  let now = 1000;
+  const uiRetry = await makeSidecar(idle, { now: () => now });
+  await uiRetry.click(uiRetry.check);
+  await uiRetry.click(uiRetry.install);
+  now += 100;
+  const previousFailure = { status: 'failed', at: now, error: 'Invalid package' };
+  uiRetry.replies['/api/update/status'] = previousFailure;
+  await uiRetry.fastPoll().fn();
+  assert.match(uiRetry.feedback.textContent, /Invalid package/);
+
+  now += 100;
+  uiRetry.replies['/api/update/install'] = { error: 'Worker could not start' };
+  await uiRetry.click(uiRetry.install);
+  uiRetry.replies['/api/status'].update = previousFailure;
+  await uiRetry.poll();
+  assert.equal(uiRetry.feedback.textContent, 'Worker could not start');
+  assert.equal(uiRetry.install.disabled, false);
+
+  // 4. Non-active HTTP 200 POST reply ({ status: 'failed', error: 'bad' }) does not start fast poll
+  const uiNonActive = await makeSidecar();
+  await uiNonActive.click(uiNonActive.check);
+  uiNonActive.replies['/api/update/install'] = { status: 'failed', error: 'checksum invalid' };
+  await uiNonActive.click(uiNonActive.install);
+  assert.match(uiNonActive.feedback.textContent, /checksum invalid/);
+  assert.equal(uiNonActive.fastPoll(), undefined);
+
+  // 5. Version check before clearing availableUpdate preserves Install button if version did NOT advance
+  const uiVersionGuard = await makeSidecar(idle, Date, '2.19.0');
+  await uiVersionGuard.click(uiVersionGuard.check);
+  await uiVersionGuard.click(uiVersionGuard.install);
+  uiVersionGuard.replies['/api/status'] = { healthy: true, version: '2.19.0', update: idle };
+  await uiVersionGuard.poll();
+  assert.equal(uiVersionGuard.install.hidden, false, 'Install button stays available if version did not advance');
+});
+
+test('Issue #124: Aux Pane adopts latest release or re-checks on VERSION_CHANGED and sidecar HTTP route returns structured 409 payload', async () => {
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  // 1. Direct VERSION_CHANGED payload with latest release updates Aux Pane immediately without triggering 900ms poll
+  let checkCalls = 0;
+  const latestRelease = {
+    status: 'available',
+    version: '2.21.0',
+    canInstall: true,
+    releaseUrl: 'https://github.com/WhiteBr1ck/agy-powertools/releases/tag/v2.21.0',
+    notes: 'Fresh release notes'
+  };
+  const sbDirect = createSidecarDomSandbox(renderAuxPaneHtml({ version: '2.19.0', language: 'zh-CN' }), {
+    fetchImpl: async url => {
+      const path = String(url).split('?')[0];
+      if (path === '/api/status') return { ok: true, json: async () => ({ version: '2.19.0', healthy: true, enabled: true, language: 'zh-CN', update: { status: 'idle' } }) };
+      if (path === '/api/update/check') {
+        checkCalls++;
+        return { ok: true, json: async () => ({ status: 'available', version: '2.20.0', canInstall: true }) };
+      }
+      if (path === '/api/update/install') {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, status: 'failed', code: 'VERSION_CHANGED', latest: latestRelease, error: '版本信息已变化，请重新检查' })
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    }
+  });
+  await tick();
+  await sbDirect.elements.get('check-update-btn').trigger('click');
+  await tick();
+  assert.equal(sbDirect.elements.get('install-update-btn').textContent, '立即更新到 v2.20.0');
+  await sbDirect.elements.get('install-update-btn').trigger('click');
+  await tick();
+  assert.equal(checkCalls, 1, 'Should adopt embedded latest release directly without extra check call');
+  assert.equal(sbDirect.elements.get('install-update-btn').hidden, false);
+  assert.equal(sbDirect.elements.get('install-update-btn').disabled, false);
+  assert.equal(sbDirect.elements.get('install-update-btn').textContent, '立即更新到 v2.21.0');
+  assert.ok(sbDirect.elements.get('update-feedback').textContent.includes('2.21.0'));
+  assert.equal(sbDirect.elements.get('update-notes').textContent, 'Fresh release notes');
+  assert.equal(sbDirect.intervals.find(i => i.ms === 900 && !i.cleared), undefined);
+
+  // 2. Legacy VERSION_CHANGED error message without latest triggers checkUpdates() automatically
+  let fallbackChecks = 0;
+  const sbFallback = createSidecarDomSandbox(renderAuxPaneHtml({ version: '2.19.0', language: 'zh-CN' }), {
+    fetchImpl: async url => {
+      const path = String(url).split('?')[0];
+      if (path === '/api/status') return { ok: true, json: async () => ({ version: '2.19.0', healthy: true, enabled: true, language: 'zh-CN', update: { status: 'idle' } }) };
+      if (path === '/api/update/check') {
+        fallbackChecks++;
+        return {
+          ok: true,
+          json: async () => ({ status: 'available', version: fallbackChecks === 1 ? '2.20.0' : '2.22.0', canInstall: true })
+        };
+      }
+      if (path === '/api/update/install') {
+        return { ok: false, status: 500, json: async () => ({ error: '版本信息已变化，请重新检查' }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    }
+  });
+  await tick();
+  await sbFallback.elements.get('check-update-btn').trigger('click');
+  await tick();
+  await sbFallback.elements.get('install-update-btn').trigger('click');
+  await tick();
+  await tick();
+  assert.equal(fallbackChecks, 2, 'Should trigger automatic re-check when latest payload is absent');
+  assert.equal(sbFallback.elements.get('install-update-btn').textContent, '立即更新到 v2.22.0');
+  assert.equal(sbFallback.elements.get('install-update-btn').disabled, false);
+
+  // 3. startSidecarWebUi POST /api/update/install maps thrown VERSION_CHANGED error to HTTP 409 JSON with latest
+  const freePort = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+  });
+  const close = await startSidecarWebUi({
+    port: freePort,
+    token: 'tok-124',
+    version: '2.19.0',
+    getStatus: async () => ({ healthy: true, enabled: true, language: 'zh-CN' }),
+    onInstallUpdate: async () => {
+      const err = new Error('版本信息已变化，请重新检查');
+      err.code = 'VERSION_CHANGED';
+      err.latestRelease = latestRelease;
+      throw err;
+    }
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${freePort}/api/update/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-124' },
+      body: JSON.stringify({ version: '2.20.0' })
+    });
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.code, 'VERSION_CHANGED');
+    assert.equal(body.latest?.version, '2.21.0');
+  } finally {
+    await close();
+  }
+});
+
+test('Issues #141, #145 & PR #143: native-host exposes proxy autoRelaunchState and resets circuit, hot-reloads custom-i18n.json, stamps beta.ensureLoaded, and hardens beta.translateBatch', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-host-v2172-'));
+  const portFile = join(dataDir, 'port');
+  const origin = 'https://127.0.0.1:5088';
+  const fetchBefore = globalThis.fetch;
+  let stop, hubReceiveEvent;
+  const replies = new Map();
+  const hubEvals = [];
+  const swarmEvals = [];
+  const translateBatchCalls = [];
+  const translateSingleCalls = [];
+  let pendingBatchCtrl = null;
+  let pendingThinkingCtrl = null;
+  try {
+    writeFileSync(portFile, '12388\n');
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+      enabled: true,
+      language: 'zh-CN',
+      proxyEnabled: true,
+      proxyUrl: 'http://127.0.0.1:7897',
+      betaThinkingTranslate: true,
+      betaActivityTranslate: true,
+      betaThinkingTrigger: 'auto',
+      betaThinkingEngine: 'free'
+    }));
+    const nowMs = Date.now();
+    writeFileSync(join(dataDir, 'relaunch-state.json'), JSON.stringify({
+      consecutiveProxyAutoRelaunches: 2,
+      lastProxyAutoRelaunchAt: nowMs,
+      proxyCircuitOpenedAt: nowMs
+    }));
+    globalThis.fetch = async () => ({
+      json: async () => [
+        {
+          id: 'hub-1',
+          type: 'page',
+          title: 'Antigravity',
+          url: origin + '/c/a',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:12388/devtools/page/a'
+        },
+        {
+          id: 'swarm-1',
+          type: 'iframe',
+          title: 'Swarm',
+          url: 'plugin://swarm--swarm_board-1/index.html',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:12388/devtools/page/swarm'
+        }
+      ]
+    });
+
+    const mockTranslator = {
+      purgeCache() {},
+      async translate(opts) {
+        translateSingleCalls.push(opts);
+        if (opts.text === 'HOLD_THINKING') {
+          return await new Promise((resolve, reject) => {
+            pendingThinkingCtrl = { resolve, reject, signal: opts.signal };
+            opts.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        return { ok: true, text: `ZH:${opts.text}`, cached: false, engine: opts.engine };
+      },
+      async translateBatch(opts) {
+        translateBatchCalls.push(opts);
+        if (opts.items?.[0] === 'HOLD_BATCH') {
+          return await new Promise((resolve, reject) => {
+            pendingBatchCtrl = { resolve, reject, signal: opts.signal };
+            opts.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        return {
+          ok: true,
+          results: opts.items.map(t => ({ text: `ZH:${t}`, cached: false, skipped: false })),
+          engine: opts.engine
+        };
+      }
+    };
+
+    stop = startNativeIntegration({
+      portFile,
+      dataDir,
+      parseSessionData: () => ({}),
+      onStatus: () => {},
+      discover: async () => [],
+      translator: mockTranslator,
+      scheduleRelaunch: () => ({ scheduled: true, target: join(dataDir, 'Antigravity.exe') }),
+      verifyRelaunch: async scheduled => ({ ...scheduled, scheduled: true, confirmed: true, manualRestartRequired: false }),
+      connect: async wsUrl => {
+        const isSwarm = wsUrl.includes('/swarm');
+        return {
+          socket: { addEventListener() {}, close() {} },
+          onEvent(cb) { if (!isSwarm) hubReceiveEvent = cb; },
+          async send(method, params) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+            if (method === 'Runtime.evaluate') {
+              const expr = String(params?.expression || '');
+              if (isSwarm) swarmEvals.push(expr);
+              else hubEvals.push(expr);
+              if (expr.startsWith('globalThis.__agyPowertoolsReceive?.(')) {
+                vm.runInNewContext(expr, {
+                  __agyPowertoolsReceive: (id, data) => { replies.set(id, JSON.parse(JSON.stringify(data))); }
+                });
+              }
+              if (expr.includes('ready:Boolean(globalThis.__agyLocalization)')) {
+                return { result: { value: { ready: true, lang: 'zh-CN' } } };
+              }
+            }
+            return { result: { value: false } };
+          }
+        };
+      }
+    });
+
+    await stop.ready;
+    await hubReceiveEvent({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin, auxData: { isDefault: true, frameId: 'frame' } } } });
+    const callRpc = async (id, payload) => {
+      replies.delete(id);
+      await hubReceiveEvent({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agyPowertoolsHost', executionContextId: 1, payload: JSON.stringify({ id, ...payload }) }
+      });
+      return replies.get(id);
+    };
+
+    // 1. Issue #141: proxy.status includes open autoRelaunchState, and proxy settings.set resets it
+    const stBefore = await callRpc(1, { method: 'proxy.status' });
+    assert.equal(stBefore.autoRelaunchState.circuitOpen, true);
+    assert.equal(stBefore.autoRelaunchState.consecutiveFailures, 2);
+    assert.ok(stBefore.autoRelaunchState.retryAfterMs > 0);
+
+    await callRpc(2, { method: 'settings.set', settings: { proxyUrl: 'http://127.0.0.1:7898' } });
+    const stAfterSet = await callRpc(3, { method: 'proxy.status' });
+    assert.equal(stAfterSet.autoRelaunchState.circuitOpen, false);
+    assert.equal(stAfterSet.autoRelaunchState.consecutiveFailures, 0);
+
+    // Re-open circuit and confirm proxy.relaunch resets it too
+    writeFileSync(join(dataDir, 'relaunch-state.json'), JSON.stringify({
+      consecutiveProxyAutoRelaunches: 2,
+      lastProxyAutoRelaunchAt: nowMs,
+      proxyCircuitOpenedAt: nowMs
+    }));
+    await callRpc(4, { method: 'proxy.relaunch', force: true });
+    const stAfterRelaunch = await callRpc(5, { method: 'proxy.status' });
+    assert.equal(stAfterRelaunch.autoRelaunchState.circuitOpen, false);
+
+    // 2. Issue #145: editing custom-i18n.json hot-reloads into both hub and swarm clients on next poll
+    hubEvals.length = 0;
+    swarmEvals.length = 0;
+    writeFileSync(join(dataDir, 'custom-i18n.json'), JSON.stringify({ 'Hello World': '你好世界' }));
+    await stop.check();
+    assert.ok(hubEvals.some(e => e.includes('globalThis.__agyCustomI18n=[["Hello World","你好世界"]]') && e.includes('rescan?.()')));
+    assert.ok(swarmEvals.some(e => e.includes('globalThis.__agyCustomI18n=[["Hello World","你好世界"]]') && e.includes('rescan?.()')));
+
+    // 3. PR #143: beta.ensureLoaded embeds SHA-256 __stamp
+    hubEvals.length = 0;
+    const loaded = await callRpc(6, { method: 'beta.ensureLoaded' });
+    assert.equal(loaded.ok, true);
+    assert.ok(hubEvals.some(e => e.includes('globalThis.__agyBetaAi.__stamp=')));
+
+    // 4. PR #143: beta.translateThinking supports stream: false (no onDelta callback)
+    const noStream = await callRpc(7, { method: 'beta.translateThinking', text: 'Check stream', stream: false });
+    assert.equal(noStream.ok, true);
+    assert.equal(translateSingleCalls.at(-1).onDelta, undefined);
+
+    // 5. PR #143: beta.translateBatch caps at 16 items & 1000 chars and sets maxConcurrency=4 for free engine
+    const oversized = Array.from({ length: 20 }, (_, i) => `item-${i}-` + 'a'.repeat(1200));
+    const batchOk = await callRpc(8, { method: 'beta.translateBatch', reqId: 'act-1', items: oversized });
+    assert.equal(batchOk.ok, true);
+    assert.equal(batchOk.items.length, 16);
+    assert.equal(batchOk.results.length, 16);
+    assert.equal(translateBatchCalls.at(-1).items.length, 16);
+    assert.equal(translateBatchCalls.at(-1).items[0].length, 1000);
+    assert.equal(translateBatchCalls.at(-1).maxConcurrency, 4);
+
+    // 6. Strict host gate rejects when betaThinkingTrigger === 'manual'
+    await callRpc(9, { method: 'settings.set', settings: { betaThinkingTrigger: 'manual' } });
+    const manualDenied = await callRpc(10, { method: 'beta.translateBatch', items: ['blocked'] });
+    assert.equal(manualDenied.ok, false);
+    assert.equal(manualDenied.code, 'disabled');
+    assert.deepEqual(manualDenied.items, []);
+
+    // 7. Disabling betaActivityTranslate aborts in-flight activity batch without aborting unrelated thinking request
+    await callRpc(11, { method: 'settings.set', settings: { betaThinkingTrigger: 'auto', betaActivityTranslate: true } });
+    const thinkingPromise = callRpc(12, { method: 'beta.translateThinking', reqId: 'trb-think-1', text: 'HOLD_THINKING' });
+    const batchPromise = callRpc(13, { method: 'beta.translateBatch', reqId: 'act-hold-1', items: ['HOLD_BATCH'] });
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(pendingBatchCtrl && pendingThinkingCtrl);
+
+    await callRpc(14, { method: 'settings.set', settings: { betaActivityTranslate: false } });
+    const batchAbortedReply = await batchPromise;
+    assert.equal(batchAbortedReply.ok, false);
+    assert.equal(batchAbortedReply.aborted, true);
+    assert.equal(pendingThinkingCtrl.signal.aborted, false, 'Unrelated thinking request must stay alive');
+    pendingThinkingCtrl.resolve({ ok: true, text: 'DONE', cached: false, engine: 'free' });
+    const thinkDone = await thinkingPromise;
+    assert.equal(thinkDone.ok, true);
+    assert.equal(thinkDone.text, 'DONE');
+  } finally {
+    await stop?.();
+    globalThis.fetch = fetchBefore;
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });

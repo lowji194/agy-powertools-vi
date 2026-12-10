@@ -6,7 +6,8 @@ import { startNativeIntegration } from '../../lib/native-host.mjs';
 import { serveRuntime } from '../../lib/runtime-control.mjs';
 import { installationPaths } from '../../lib/lifecycle.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS } from '../../lib/settings.mjs';
-import { configureLaunchers, createColdStartRelaunchCoordinator, isRemoteSshEnvironment, manualLaunchCommand, maybePromptPostUpdateRelaunch, recordDebugPortReady, recordProxyReady, scheduleRelaunchWithDebugPort, verifyRelaunchStarted } from '../../lib/launcher.mjs';
+import { createExchangeRateStore } from '../../lib/pricing.mjs';
+import { configureLaunchers, createColdStartRelaunchCoordinator, isRemoteSshEnvironment, manualLaunchCommand, maybePromptPostUpdateRelaunch, recordDebugPortReady, recordProxyReady, resetProxyAutoRelaunchCircuit, scheduleRelaunchWithDebugPort, verifyRelaunchStarted } from '../../lib/launcher.mjs';
 import { checkProxyPortOpen, inspectProxyRuntime } from '../../lib/proxy.mjs';
 import { startSidecarWebUi } from '../../lib/sidecar-ui.mjs';
 import { checkForUpdates } from '../../lib/updates.mjs';
@@ -27,6 +28,8 @@ const isDirectRun = (() => {
 if (isDirectRun) {
   const paths = installationPaths();
   const settings = createSettingsStore();
+  const fxStore = createExchangeRateStore(paths.data, { home: paths.home, env: process.env });
+  if (settings.get().currency === 'CNY') void fxStore.refresh().catch(() => {});
   const remoteSsh = isRemoteSshEnvironment();
   let missingPortPolls = 0, shortcutsHealed = false, everConnectedDebugPort = false;
   const relaunchCoordinator = createColdStartRelaunchCoordinator({
@@ -86,6 +89,9 @@ if (isDirectRun) {
   }
   const stop = startNativeIntegration({
     parseSessionData,
+    dataDir: paths.data,
+    fxStore,
+    home: paths.home,
     onDebugPortReady() {
       const wasConnected = everConnectedDebugPort;
       everConnectedDebugPort = true;
@@ -116,7 +122,7 @@ if (isDirectRun) {
       missingPortPolls++;
       scheduleHealLaunchers();
       const current = settings.get();
-      if (current.enabled !== false) {
+      if (current.enabled !== false && missingPortPolls >= 2) {
         if (process.platform === 'darwin' && current.macAutoRelaunch !== false) {
           const autoRes = relaunchCoordinator.attemptMac({
             enabled: current.enabled !== false,
@@ -124,14 +130,12 @@ if (isDirectRun) {
           });
           if (autoRes.relaunched || autoRes.reason === 'already-attempted-session' || autoRes.reason === 'cooldown' || autoRes.reason === 'deferred-for-proxy-probe') return;
         }
-        if (missingPortPolls >= 2) {
-          maybePromptPostUpdateRelaunch({
-            dataDir: paths.data,
-            installDir: paths.installed,
-            language: current.language || DEFAULT_SETTINGS.language,
-            home: paths.home
-          });
-        }
+        maybePromptPostUpdateRelaunch({
+          dataDir: paths.data,
+          installDir: paths.installed,
+          language: current.language || DEFAULT_SETTINGS.language,
+          home: paths.home
+        });
       }
     }
   });
@@ -158,10 +162,17 @@ if (isDirectRun) {
     },
     onRelaunch: async () => {
       if (remoteSsh) return { scheduled: false, reason: 'ssh-remote' };
+      try { resetProxyAutoRelaunchCircuit(paths.data); } catch {}
       const scheduled = scheduleRelaunchWithDebugPort({ dataDir: paths.data, home: paths.home });
       return verifyRelaunchStarted(scheduled, { dataDir: paths.data });
     },
-    onSetSettings: patch => settings.set(patch),
+    onSetSettings: patch => {
+      const prev = settings.get();
+      const next = settings.set(patch);
+      if (prev.betaThinkingTranslate && !next.betaThinkingTranslate) stop.purgeTranslateCache?.();
+      if (next.currency === 'CNY') void fxStore.refresh().catch(() => {});
+      return next;
+    },
     onCheckUpdate: () => checkForUpdates({ currentVersion: version }),
     onInstallUpdate: ({ version: expectedVersion } = {}) => startUpdate({ currentVersion: version, expectedVersion }),
     onUpdateStatus: () => updateStatus(undefined, version)

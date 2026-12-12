@@ -96,6 +96,8 @@ test('a retried request does not fail a running turn, and genuine termination re
 
 test('native integration follows conversation titles and excludes external pages and iframes',()=>{
   assert.ok(isHubTarget({type:'page',title:'Antigravity',url:'https://127.0.0.1:1234/'}));
+  assert.ok(isHubTarget({type:'page',title:'Antigravity',url:'http://127.0.0.1:1234/'}));
+  assert.ok(isHubTarget({type:'page',title:'Antigravity',url:'http://localhost:1234/'}));
   assert.ok(isHubTarget({type:'page',title:'(3) Antigravity',url:'https://127.0.0.1:1234/powertools'}));
   assert.ok(isHubTarget({type:'page',title:'Conversation - Project - Antigravity',url:'https://127.0.0.1:1234/c/fixture'}));
   assert.ok(isHubTarget({type:'page',title:'(2) Conversation - Project - Antigravity',url:'https://127.0.0.1:1234/c/fixture'}));
@@ -104,6 +106,7 @@ test('native integration follows conversation titles and excludes external pages
   assert.ok(isHubTarget({type:'page',title:'Conversation - Project - Antigravity [SSH: prod-box]',url:'https://127.0.0.1:1234/c/fixture'}));
   assert.ok(!isHubTarget({type:'page',title:'Antigravity Docs',url:'https://127.0.0.1:1234/'}));
   assert.ok(!isHubTarget({type:'page',title:'Antigravity',url:'https://example.com/'}));
+  assert.ok(!isHubTarget({type:'page',title:'Antigravity',url:'http://example.com/'}));
   assert.ok(!isHubTarget({type:'iframe',title:'Antigravity',url:'https://127.0.0.1:1234/'}));
   assert.equal(findIdentifier({events:[{response:{conversationId:'new-id'}}]}),'new-id');
   assert.equal(findIdentifier({events:[{metadata:{projectId:'source-project'}}]},['projectId']),'source-project');
